@@ -1,0 +1,460 @@
+// geometry.js — the well (tube) shapes and the perspective projection that
+// turns a (lane, depth) simulation coordinate into a view-space point.
+//
+// Pure logic: no DOM/canvas/audio imports, Node-testable in isolation. This
+// is deliberately the ONLY place that knows what a well looks like — both
+// the simulation (collision, flipping, spikes) and render.js call the same
+// project()/laneCenter() functions, so the picture and the maths can never
+// drift apart. That was the single biggest bug class in the sibling project
+// (see docs/BUILD-LOG.md, "reachability"): an enemy that renders in one
+// place and collides in another is unhittable and nobody notices.
+//
+// COORDINATES
+//   lane   integer 0..lanes-1. A lane is the strip between rim vertex L and
+//          rim vertex L+1; its centre line is at vertex-space u = L + 0.5.
+//   u      continuous position along the rim in *vertex* units. Integers sit
+//          on lane boundaries (where fuseballs travel), halves on lane
+//          centres (where everything else travels).
+//   depth  0 = the rim, right under the player's claw. 1 = the far end of
+//          the tube. Enemies spawn at 1 and come at you.
+
+export const VIEW_W = 480;
+export const VIEW_H = 360;
+export const HUD_H = 34;
+
+/** Vanishing point. Sits above centre so open wells have room below it. */
+export const WELL_CX = 240;
+export const WELL_CY = 180;
+/** Rim "radius": unit outline coordinates are multiplied by this. */
+export const WELL_R = 140;
+
+/**
+ * The far end of the tube is drawn at FAR_SCALE of rim size rather than
+ * collapsing to a point — real Tempest's tube bottoms out in a small
+ * visible copy of the shape, and enemies need somewhere to *be* at depth 1.
+ * DEPTH_K bends the depth->size curve so the last quarter of the approach
+ * doubles an enemy's size: that acceleration is the whole feel of the game.
+ */
+export const FAR_SCALE = 0.11;
+export const DEPTH_K = 2.6;
+
+export function clamp01(v) {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/** Size multiplier of the well cross-section at `depth`. 1 at the rim. */
+export function depthScale(depth) {
+  const d = clamp01(depth);
+  return FAR_SCALE + (1 - FAR_SCALE) * ((1 - d) / (1 + DEPTH_K * d));
+}
+
+// --- shape outlines ---------------------------------------------------------
+// Unit space: x right, y DOWN (screen convention), roughly within [-1, 1].
+// Outlines are polygons (closed) or polylines (open); makeWell resamples them
+// to equal-arc-length lanes, so the vertex count here is free — it only has
+// to describe the silhouette.
+
+function circleOutline(n = 64, from = -Math.PI / 2, span = Math.PI * 2, closed = true) {
+  const pts = [];
+  const steps = closed ? n : n - 1;
+  for (let i = 0; i < n; i++) {
+    const a = from + span * (i / steps);
+    pts.push([Math.cos(a), Math.sin(a)]);
+  }
+  return pts;
+}
+
+function polarOutline(rOf, n = 144) {
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = -Math.PI / 2 + (Math.PI * 2 * i) / n;
+    const r = rOf(a);
+    pts.push([Math.cos(a) * r, Math.sin(a) * r]);
+  }
+  return pts;
+}
+
+function heartOutline(n = 144) {
+  const raw = [];
+  let max = 0;
+  for (let i = 0; i < n; i++) {
+    const t = (Math.PI * 2 * i) / n;
+    const x = 16 * Math.sin(t) ** 3;
+    // Negated: the textbook heart has +y up, our view space has +y down.
+    const y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+    max = Math.max(max, Math.abs(x), Math.abs(y));
+    raw.push([x, y]);
+  }
+  return raw.map(([x, y]) => [x / max, y / max]);
+}
+
+const P = 1 / 3; // plus arm half-width — see the `plus` entry below
+
+/**
+ * The sixteen wells. Sixteen is not an arbitrary number: the arcade original
+ * ships sixteen distinct well shapes and cycles them, so the shape you are
+ * looking at tells you where you are in the loop.
+ *
+ * `lanes` varies on purpose, and not only for variety: for a hard-cornered
+ * outline the lane count is chosen so the corners land exactly on lane
+ * boundaries. resample() preserves corners either way, but when the count
+ * divides the corner structure every lane also comes out the same width —
+ * see each entry's arithmetic. A 12- and a 15-lane well among the 16s also
+ * changes how far a flipper has to travel to reach you, which is the real
+ * difficulty knob.
+ */
+const SHAPES = {
+  circle: { closed: true, lanes: 16, outline: circleOutline(96) },
+  // 4 sides x 4 lanes.
+  square: { closed: true, lanes: 16, outline: [[-1, -1], [1, -1], [1, 1], [-1, 1]] },
+  // Arm half-width 1/3 makes all twelve edges exactly 2/3 long (an arm's
+  // short edge is 2*(1/3), its long edge 1 - 1/3), so twelve lanes map one
+  // to one onto them. Wide lanes, few of them: nowhere to hide.
+  plus: {
+    closed: true,
+    lanes: 12,
+    outline: [
+      [-P, -1], [P, -1], [P, -P], [1, -P],
+      [1, P], [P, P], [P, 1], [-P, 1],
+      [-P, P], [-1, P], [-1, -P], [-P, -P],
+    ],
+  },
+  heart: { closed: true, lanes: 16, outline: heartOutline() },
+  // A smooth six-lobe rosette rather than a hard-cornered star: a sharp tip
+  // makes the two lanes straddling it read as half-width slivers on screen
+  // even though resample() gives them the same arc length as everything else.
+  star: { closed: true, lanes: 16, outline: polarOutline(a => 0.78 + 0.22 * Math.cos(6 * a)) },
+  // Four cusps (where the |cos| kinks), four lanes each.
+  clover: { closed: true, lanes: 16, outline: polarOutline(a => 0.62 + 0.38 * Math.abs(Math.cos(2 * a))) },
+  // Two cusps, eight lanes each.
+  peanut: { closed: true, lanes: 16, outline: polarOutline(a => 0.6 + 0.4 * Math.abs(Math.cos(a))) },
+  // Proportioned so the eight edges are 2u/1u/2u/3u and mirrored — 16u in
+  // total, hence 16 lanes of exactly u. u works out at 0.4746 unit.
+  bowtie: {
+    closed: true,
+    lanes: 16,
+    outline: [
+      [-0.9916, -0.7119], [-0.2373, -0.1356], [0.2373, -0.1356], [0.9916, -0.7119],
+      [0.9916, 0.7119], [0.2373, 0.1356], [-0.2373, 0.1356], [-0.9916, 0.7119],
+    ],
+  },
+  // 3 near-equilateral sides x 5 lanes.
+  triangle: { closed: true, lanes: 15, outline: [[0, -1], [0.94, 0.62], [-0.94, 0.62]] },
+  // 6 sides x 2 lanes.
+  hex: { closed: true, lanes: 12, outline: circleOutline(6) },
+
+  // Open wells. These are ribbons, not tubes: the player cannot wrap past
+  // either end, and neither can anything else. Their outlines sit low in
+  // unit space so the rim lands near the bottom of the screen and the tube
+  // recedes upward toward the vanishing point.
+  //
+  // They also run WIDER than unit — out to ~1.45 — because an open well
+  // spends its lanes on one pass instead of a full circuit. At unit width a
+  // 16-lane flat well gives 17px lanes; stretched to the screen edges it
+  // gives 26px, which is what the closed wells feel like.
+  flat: { closed: false, lanes: 16, outline: [[-1.5, 0.72], [1.5, 0.72]] },
+  // 2 equal arms x 8 lanes.
+  vee: { closed: false, lanes: 16, outline: [[-1.4, 0.02], [0, 0.95], [1.4, 0.02]] },
+  // Edges 2u/2u/8u/2u/2u where u = 0.26 unit — 16u, hence 16 equal lanes.
+  uwell: {
+    closed: false,
+    lanes: 16,
+    outline: [
+      [-1.4077, -0.038], [-1.4077, 0.482], [-1.04, 0.85],
+      [1.04, 0.85], [1.4077, 0.482], [1.4077, -0.038],
+    ],
+  },
+  // Five 2u treads and four 1u risers, u = 0.28 unit — 14u, 14 equal lanes.
+  steps: {
+    closed: false,
+    lanes: 14,
+    outline: [
+      [-1.4, 0.85], [-0.84, 0.85], [-0.84, 0.57], [-0.28, 0.57], [-0.28, 0.29],
+      [0.28, 0.29], [0.28, 0.57], [0.84, 0.57], [0.84, 0.85], [1.4, 0.85],
+    ],
+  },
+  // Three edges of near-identical length; 16 lanes split 5/6/5.
+  trapezoid: {
+    closed: false,
+    lanes: 16,
+    outline: [[-1.45, 0.8], [-0.7, -0.12], [0.7, -0.12], [1.45, 0.8]],
+  },
+  fan: { closed: false, lanes: 16, outline: circleOutline(96, Math.PI * 0.75, Math.PI * 1.5, false) },
+};
+
+export const SHAPE_NAMES = Object.keys(SHAPES);
+
+/**
+ * Resample a polyline into `count` equal-arc-length spans, returning the
+ * `count + 1` points that bound them (both endpoints included).
+ *
+ * Equal arc length is what makes every lane the same width to the player's
+ * thumb regardless of silhouette: a plus-shaped well resampled by vertex
+ * index would give you four huge lanes and twelve slivers.
+ */
+function resampleRun(pts, count) {
+  const cum = [0];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    cum.push(cum[i] + Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]));
+  }
+  const total = cum[cum.length - 1];
+  const out = [];
+  let seg = 0;
+  for (let k = 0; k <= count; k++) {
+    const target = Math.min(total, (total * k) / count);
+    while (seg + 2 < pts.length && cum[seg + 1] < target) seg++;
+    const segLen = cum[seg + 1] - cum[seg];
+    const f = segLen > 1e-9 ? (target - cum[seg]) / segLen : 0;
+    out.push([
+      pts[seg][0] + (pts[seg + 1][0] - pts[seg][0]) * f,
+      pts[seg][1] + (pts[seg + 1][1] - pts[seg][1]) * f,
+    ]);
+  }
+  return out;
+}
+
+/** Cosine of the smallest turn that counts as a corner worth keeping. */
+const CORNER_COS = Math.cos((35 * Math.PI) / 180);
+
+/**
+ * Indices of outline vertices where the path turns hard enough that dropping
+ * the vertex would visibly change the silhouette. Open polylines always keep
+ * both endpoints — they are the ends of the ribbon, not decoration.
+ */
+function cornerIndices(outline, closed) {
+  const n = outline.length;
+  const out = [];
+  const lo = closed ? 0 : 1;
+  const hi = closed ? n : n - 1;
+  for (let i = lo; i < hi; i++) {
+    const p = outline[i];
+    const a = outline[(i - 1 + n) % n];
+    const b = outline[(i + 1) % n];
+    const ux = p[0] - a[0], uy = p[1] - a[1];
+    const vx = b[0] - p[0], vy = b[1] - p[1];
+    const ul = Math.hypot(ux, uy), vl = Math.hypot(vx, vy);
+    if (ul < 1e-9 || vl < 1e-9) continue;
+    if ((ux * vx + uy * vy) / (ul * vl) < CORNER_COS) out.push(i);
+  }
+  return out;
+}
+
+/** Sum of the segment lengths of a polyline. */
+function runLength(pts) {
+  let t = 0;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    t += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+  }
+  return t;
+}
+
+/**
+ * Hand out `count` lanes across `lens` runs, proportional to run length, with
+ * largest-remainder rounding so the total lands exactly on `count` and every
+ * run keeps at least one lane (a run is a corner-to-corner stretch of
+ * silhouette; losing it would round the corner off).
+ *
+ * The proportion is taken against the FULL count, not against the leftover
+ * after reserving one lane per run. That distinction is the whole ballgame:
+ * reserving first perturbs the ratios, so a well proportioned as 2:2:8:2:2 —
+ * which is how `uwell` is built — comes out 2:2:7:3:2 and grows a lane 70%
+ * wider than its neighbour. Against the full count it lands on 2:2:8:2:2.
+ */
+function allocateLanes(lens, count) {
+  const total = lens.reduce((a, b) => a + b, 0) || 1;
+
+  // Rounded CUMULATIVE shares, differenced — not each run's own share floored
+  // and the remainders handed out afterwards. Flooring individual shares is
+  // not robust here: these outlines are proportioned so their shares land
+  // exactly on integers, and a share that computes as 1.9999999 instead of
+  // 2.0000001 floors to 1. When that happens to every run at once the
+  // remainder pass hands out one lane each and the allocation collapses to a
+  // flat count/runs — which is how `bowtie` ended up with a 3x lane spread.
+  // Differencing rounded cumulative totals is exact at the boundaries and
+  // sums to `count` by construction.
+  const alloc = [];
+  let cum = 0;
+  let prev = 0;
+  for (let i = 0; i < lens.length; i++) {
+    cum += lens[i];
+    const upTo = i === lens.length - 1 ? count : Math.round((cum / total) * count);
+    alloc.push(upTo - prev);
+    prev = upTo;
+  }
+
+  // Every run must keep at least one lane or its corner disappears. Borrow
+  // from the run that can most afford it. Reachable only when a run is
+  // shorter than half a lane; resample() has already guaranteed there are no
+  // more runs than lanes, so this always terminates with a valid split.
+  for (let i = 0; i < alloc.length; i++) {
+    while (alloc[i] < 1) {
+      let donor = -1;
+      for (let j = 0; j < alloc.length; j++) {
+        if (alloc[j] > 1 && (donor < 0 || alloc[j] > alloc[donor])) donor = j;
+      }
+      if (donor < 0) break;
+      alloc[donor] -= 1;
+      alloc[i] += 1;
+    }
+  }
+  return alloc;
+}
+
+/**
+ * Resample an outline into rim vertices: `count` for a closed well, `count+1`
+ * for an open one (a ribbon with N lanes has N+1 edges).
+ *
+ * Corners are preserved. A plain equal-arc-length walk would cut the tips off
+ * `plus` and round out the waist of `bowtie` whenever a lane happened to
+ * straddle a vertex, and the well would no longer be the shape it claims to
+ * be. So the outline is split at its hard turns and each corner-to-corner run
+ * is resampled on its own; lanes are shared out between runs by length. Where
+ * the lane count divides the corner structure — which is how the SHAPES table
+ * picks its lane counts — this lands on exactly equal lanes anyway.
+ *
+ * Falls back to a single uniform walk when the outline has no corners (every
+ * smooth well) or more corners than lanes to spend on them.
+ */
+export function resample(outline, count, closed) {
+  const corners = cornerIndices(outline, closed);
+  const n = outline.length;
+
+  if (corners.length === 0 || corners.length > count) {
+    const pts = closed ? outline.concat([outline[0]]) : outline;
+    const walk = resampleRun(pts, count);
+    return closed ? walk.slice(0, count) : walk;
+  }
+
+  // Runs: corner -> next corner for a closed outline (wrapping, so a single
+  // corner yields one run all the way round); the natural spans between the
+  // endpoints and any interior corners for an open one.
+  const bounds = closed ? corners : [0, ...corners, n - 1];
+  const runs = [];
+  const limit = closed ? bounds.length : bounds.length - 1;
+  for (let k = 0; k < limit; k++) {
+    const from = bounds[k];
+    const to = bounds[(k + 1) % bounds.length];
+    const pts = [outline[from]];
+    let i = from;
+    do {
+      i = (i + 1) % n;
+      pts.push(outline[i]);
+    } while (i !== to);
+    runs.push(pts);
+  }
+
+  const alloc = allocateLanes(runs.map(runLength), count);
+  const out = [];
+  for (let r = 0; r < runs.length; r++) {
+    const pts = resampleRun(runs[r], alloc[r]);
+    // Drop each run's final point: it is the next run's first. The open
+    // outline's very last point is re-appended below.
+    for (let k = 0; k < alloc[r]; k++) out.push(pts[k]);
+  }
+  if (!closed) out.push(outline[n - 1].slice());
+  return out;
+}
+
+/**
+ * Build the well for a shape name. The returned object is plain data and is
+ * never mutated by the sim — levels.js hands one to state.js per wave.
+ *
+ * @returns {{shape:string, lanes:number, closed:boolean,
+ *            rim:{x:number,y:number}[], center:{x:number,y:number}}}
+ *   `rim` has `lanes` entries for a closed well and `lanes + 1` for an open one.
+ */
+export function makeWell(shape) {
+  const spec = SHAPES[shape] || SHAPES.circle;
+  const unit = resample(spec.outline, spec.lanes, spec.closed);
+  return {
+    shape: SHAPES[shape] ? shape : 'circle',
+    lanes: spec.lanes,
+    closed: spec.closed,
+    rim: unit.map(([x, y]) => ({ x: WELL_CX + x * WELL_R, y: WELL_CY + y * WELL_R })),
+    center: { x: WELL_CX, y: WELL_CY },
+  };
+}
+
+// --- lane arithmetic --------------------------------------------------------
+
+/** Normalise an integer lane: wrap on a closed well, clamp on an open one. */
+export function wrapLane(well, lane) {
+  const n = well.lanes;
+  if (!well.closed) return Math.max(0, Math.min(n - 1, Math.round(lane)));
+  const r = Math.round(lane) % n;
+  return r < 0 ? r + n : r;
+}
+
+/** Same, for a continuous lane position (the player's analog spinner). */
+export function wrapLanePos(well, pos) {
+  const n = well.lanes;
+  if (!well.closed) return Math.max(0, Math.min(n - 1, pos));
+  const r = pos % n;
+  return r < 0 ? r + n : r;
+}
+
+/**
+ * Shortest signed lane distance from `from` to `to` — the direction a flipper
+ * should flip to reach you. Wraps the short way round a closed well; on an
+ * open well there is only one way round, so it is a plain difference.
+ */
+export function laneDelta(well, from, to) {
+  const n = well.lanes;
+  if (!well.closed) return to - from;
+  let d = (to - from) % n;
+  if (d > n / 2) d -= n;
+  if (d < -n / 2) d += n;
+  return d;
+}
+
+/** The two rim vertices bounding a lane. */
+export function laneEdges(well, lane) {
+  const n = well.lanes;
+  const l = wrapLane(well, lane);
+  const a = well.rim[l];
+  const b = well.closed ? well.rim[(l + 1) % n] : well.rim[l + 1];
+  return [a, b];
+}
+
+/** Rim point at continuous vertex position `u`. */
+export function rimAt(well, u) {
+  const n = well.lanes;
+  let t = u;
+  if (well.closed) {
+    t %= n;
+    if (t < 0) t += n;
+  } else {
+    t = Math.max(0, Math.min(n, t));
+  }
+  const i = Math.floor(t);
+  const f = t - i;
+  const a = well.rim[well.closed ? i % n : Math.min(i, n)];
+  const b = well.rim[well.closed ? (i + 1) % n : Math.min(i + 1, n)];
+  return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f };
+}
+
+/** Project a rim-plane point down the tube to `depth`. */
+export function project(well, pt, depth) {
+  const s = depthScale(depth);
+  return {
+    x: well.center.x + (pt.x - well.center.x) * s,
+    y: well.center.y + (pt.y - well.center.y) * s,
+  };
+}
+
+/** Point at continuous vertex position `u`, `depth` down the tube. */
+export function tubePoint(well, u, depth) {
+  return project(well, rimAt(well, u), depth);
+}
+
+/** Centre line of a lane at `depth` — where enemies and shots actually sit. */
+export function laneCenter(well, lane, depth) {
+  return tubePoint(well, wrapLane(well, lane) + 0.5, depth);
+}
+
+/** On-screen width of a lane at `depth`; sprites scale off this. */
+export function laneWidth(well, lane, depth) {
+  const [a, b] = laneEdges(well, lane);
+  const s = depthScale(depth);
+  return Math.hypot(b.x - a.x, b.y - a.y) * s;
+}
