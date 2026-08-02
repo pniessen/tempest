@@ -458,3 +458,20 @@ export function laneWidth(well, lane, depth) {
   const s = depthScale(depth);
   return Math.hypot(b.x - a.x, b.y - a.y) * s;
 }
+
+/**
+ * Which lane a continuous vertex position falls in. `u` = 3.0 and `u` = 3.99
+ * are both lane 3; a fuseball sitting exactly on a boundary is counted as
+ * being in the lane it is entering.
+ */
+export function laneOfU(well, u) {
+  const n = well.lanes;
+  let t = u;
+  if (well.closed) {
+    t %= n;
+    if (t < 0) t += n;
+  } else {
+    t = Math.max(0, Math.min(n - 1e-9, t));
+  }
+  return Math.min(n - 1, Math.floor(t));
+}

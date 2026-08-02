@@ -1,0 +1,438 @@
+// state.js — the simulation. Owns the game object, the phase machine, and the
+// per-step update order. Pure logic: no DOM/canvas/audio imports, so the whole
+// game is drivable from `node --test`.
+//
+// ENTROPY BOUNDARY. This module never calls Date.now() or Math.random(). All
+// randomness comes from seeded generators (`game.runRng`, `game.waveRng`);
+// the only entropy that ever crosses in is the `seed` argument main.js passes
+// to updateGame, and it is consumed on exactly one frame — the one where the
+// attract screen's mode select is dismissed. That is what makes a run
+// reproducible and this file brute-force testable.
+//
+// PHASES
+//   attract   title, mode select, high score table
+//   levelIn   the well flies in; nothing can hurt you yet
+//   playing   the wave
+//   dying     you are exploding
+//   warp      wave cleared: ride the tube down, dodging your own leftover spikes
+//   enterScore  initials
+//   gameOver  the tally, then back to attract
+//
+// game.events is the AUDIO channel: strings, cleared once per rendered frame
+// by main.js. game.fx is the VISUAL channel: {kind, u, depth} records consumed
+// and cleared by the renderer. They are never merged and never cleared
+// anywhere else.
+
+import { makeWell, VIEW_W, VIEW_H, HUD_H, wrapLane } from './geometry.js';
+import { levelSpec, levelBonus, isBossLevel } from './levels.js';
+import { mulberry32 } from './rng.js';
+import { createPlayer, placePlayer, movePlayer, updatePlayer, killPlayer, ZAP_CHARGES } from './player.js';
+import { createCombo, updateCombo, resetCombo } from './combo.js';
+import { createSpikes, clearSpikes, spikeTip, spikesRemaining, SPIKE_MIN } from './spikes.js';
+import {
+  spawnDirector, updateEnemies, contactWithPlayer, waveCleared, superzap, spawnEnemy,
+} from './enemies.js';
+import { updatePlayerShots, updateEnemyShots, clearShots } from './shots.js';
+import { createBoss, updateBoss, clearBoss } from './boss.js';
+import { updateCapsules, updatePowerup, clearCapsules } from './powerups.js';
+import { award, isHighScore, loadScores, recordScore, INITIALS_LEN } from './score.js';
+
+export { VIEW_W, VIEW_H, HUD_H, INITIALS_LEN };
+
+export const DT = 1 / 60;
+export const START_LIVES = 3;
+
+export const LEVEL_IN_TIME = 1.15;
+export const DYING_TIME = 1.5;
+export const WARP_TIME = 2.7;
+export const GAME_OVER_TIME = 3.4;
+
+/**
+ * Start levels, the arcade's skill-select in mod clothing. Picking a harder
+ * start pays a flat bonus, exactly as the original does — you are buying
+ * difficulty, not skipping content.
+ */
+export const MODES = [
+  { key: 'rookie', label: 'ROOKIE', level: 1, bonus: 0 },
+  { key: 'veteran', label: 'VETERAN', level: 5, bonus: 2000 },
+  { key: 'expert', label: 'EXPERT', level: 9, bonus: 6000 },
+];
+
+export function modeByKey(key) {
+  return MODES.find(m => m.key === key) ?? MODES[0];
+}
+
+export function createGame(modeKey = 'rookie', seed = 1) {
+  const mode = modeByKey(modeKey);
+  const spec = levelSpec(mode.level);
+  const game = {
+    mode: mode.key,
+    modeIndex: MODES.indexOf(mode),
+    phase: 'attract',
+    phaseTimer: 0,
+    paused: false,
+    /** Hit-stop, in seconds. Everything except the timer freezes while > 0. */
+    freeze: 0,
+
+    level: mode.level,
+    spec,
+    well: spec.well,
+
+    player: createPlayer(),
+    enemies: [],
+    shots: [],
+    enemyShots: [],
+    capsules: [],
+    spikes: createSpikes(spec.well.lanes),
+    boss: null,
+    powerup: null,
+
+    score: 0,
+    lives: START_LIVES,
+    livesGranted: 0,
+    combo: createCombo(),
+
+    zapCharges: ZAP_CHARGES,
+    zapUsedThisWave: false,
+    zapFlash: 0,
+
+    remaining: 0,
+    spawnTimer: 0,
+    nextId: 1,
+
+    events: [],
+    fx: [],
+    scoreEvents: [],
+
+    runRng: mulberry32(seed),
+    waveRng: mulberry32(seed),
+    seed,
+
+    // Initials entry
+    initials: ['A', 'A', 'A'],
+    initialIndex: 0,
+    initialsCooldown: 0,
+    highScores: loadScores(),
+
+    // Presentation-only readouts the renderer reads and the sim writes.
+    levelFlash: 0,
+    stats: { waves: 0 },
+  };
+  return game;
+}
+
+// --- phase plumbing ---------------------------------------------------------
+
+/**
+ * The one place `phase` changes. Zeroes `phaseTimer` and `freeze`: hit-stop
+ * that must survive a transition has to be applied AFTER the setPhase call,
+ * not before it. That ordering trap cost the sibling project a shipped bug.
+ */
+export function setPhase(game, phase, timer = 0) {
+  game.phase = phase;
+  game.phaseTimer = timer;
+  game.freeze = 0;
+}
+
+/**
+ * Begin a wave. `fresh` distinguishes a new level from a retry after death:
+ * a retry keeps the spikes. They are the standing consequence of every spiker
+ * you failed to kill, and wiping them on death would make dying a way to tidy
+ * up the well.
+ */
+export function startLevel(game, level, fresh = true) {
+  game.level = level;
+  game.spec = levelSpec(level);
+  game.well = game.spec.well;
+
+  if (fresh || game.spikes.length !== game.well.lanes) {
+    game.spikes = createSpikes(game.well.lanes);
+  }
+
+  game.enemies.length = 0;
+  clearShots(game);
+  clearCapsules(game);
+  clearBoss(game);
+  game.powerup = null;
+
+  game.remaining = game.spec.budget;
+  game.spawnTimer = game.spec.spawnInterval * 0.6;
+  game.zapCharges = ZAP_CHARGES;
+  game.zapUsedThisWave = false;
+  game.zapFlash = 0;
+  resetCombo(game);
+
+  // Wave RNG is reseeded per level from the run RNG: two runs from the same
+  // seed play identically, but level 7 does not replay level 3's dice.
+  game.waveRng = mulberry32(Math.floor(game.runRng() * 0xffffffff));
+
+  placePlayer(game, Math.floor(game.well.lanes / 2));
+  seedSpikers(game);
+  if (game.spec.boss) game.boss = createBoss(game, level);
+
+  game.levelFlash = 1;
+  setPhase(game, 'levelIn', LEVEL_IN_TIME);
+  game.events.push('levelStart');
+}
+
+/** Spikers already at work when the wave opens. */
+function seedSpikers(game) {
+  for (let i = 0; i < game.spec.seedSpikers; i++) {
+    const lane = wrapLane(game.well, Math.floor(game.waveRng() * game.well.lanes));
+    spawnEnemy(game, 'spiker', lane, { spawned: true, limit: 0.3 + game.waveRng() * 0.3 });
+  }
+}
+
+export function startRun(game, modeKey, seed) {
+  const mode = modeByKey(modeKey);
+  game.mode = mode.key;
+  game.modeIndex = MODES.indexOf(mode);
+  game.score = 0;
+  game.lives = START_LIVES;
+  game.livesGranted = 0;
+  game.stats = { waves: 0, kills: 0 };
+  game.combo = createCombo();
+  game.scoreEvents.length = 0;
+  game.seed = seed;
+  game.runRng = mulberry32(seed);
+  game.nextId = 1;
+  game.player = createPlayer();
+  if (mode.bonus) award(game, mode.bonus, 'startBonus');
+  startLevel(game, mode.level, true);
+}
+
+export function togglePause(game) {
+  if (game.phase === 'attract' || game.phase === 'gameOver') return false;
+  game.paused = !game.paused;
+  game.events.push(game.paused ? 'pause' : 'unpause');
+  return game.paused;
+}
+
+export function restartRun(game, seed) {
+  if (game.phase === 'attract') return false;
+  startRun(game, game.mode, seed >>> 0 || 1);
+  return true;
+}
+
+// --- the update -------------------------------------------------------------
+
+/**
+ * One fixed simulation step.
+ *
+ * @param {object} game
+ * @param {{state:object, pressed:(n:string)=>boolean}} input
+ * @param {number} dt   always DT; passed in so tests can step irregularly
+ * @param {number} seed entropy from the caller. Read only on the frame the
+ *   attract screen is dismissed — see the ENTROPY BOUNDARY note at the top.
+ */
+export function updateGame(game, input, dt, seed = 1) {
+  if (game.paused) return;
+
+  // Hit-stop. The timer still runs; nothing else does.
+  if (game.freeze > 0) {
+    game.freeze = Math.max(0, game.freeze - dt);
+    return;
+  }
+
+  if (game.zapFlash > 0) game.zapFlash = Math.max(0, game.zapFlash - dt);
+  if (game.levelFlash > 0) game.levelFlash = Math.max(0, game.levelFlash - dt * 1.4);
+  game.phaseTimer = Math.max(0, game.phaseTimer - dt);
+
+  switch (game.phase) {
+    case 'attract': updateAttract(game, input, seed); break;
+    case 'levelIn': updateLevelIn(game, input, dt); break;
+    case 'playing': updatePlaying(game, input, dt); break;
+    case 'dying': updateDying(game, dt); break;
+    case 'warp': updateWarp(game, input, dt); break;
+    case 'enterScore': updateEnterScore(game, input, dt); break;
+    case 'gameOver': updateGameOver(game); break;
+    default: setPhase(game, 'attract'); break;
+  }
+}
+
+function updateAttract(game, input, seed) {
+  if (input.pressed('left')) {
+    game.modeIndex = (game.modeIndex + MODES.length - 1) % MODES.length;
+    game.events.push('menu');
+  }
+  if (input.pressed('right')) {
+    game.modeIndex = (game.modeIndex + 1) % MODES.length;
+    game.events.push('menu');
+  }
+  if (input.pressed('fire') || input.pressed('start')) {
+    game.highScores = loadScores();
+    startRun(game, MODES[game.modeIndex].key, (seed >>> 0) || 1);
+  }
+}
+
+/**
+ * The well flies in. The player can already move — lining up before the first
+ * spawn is a real decision and taking it away would just be a loading screen.
+ */
+function updateLevelIn(game, input, dt) {
+  movePlayer(game, input, dt);
+  if (game.phaseTimer <= 0) setPhase(game, 'playing');
+}
+
+function updatePlaying(game, input, dt) {
+  updatePlayer(game, input, dt);
+  if (input.pressed('zap')) superzap(game);
+
+  spawnDirector(game, dt);
+  updateEnemies(game, dt);
+  if (game.boss) updateBoss(game, dt);
+  updatePlayerShots(game, dt);
+  updateEnemyShots(game, dt);
+  updateCapsules(game, dt);
+  updatePowerup(game, dt);
+
+  // Contact is checked AFTER everything has moved, so a flipper that arrives
+  // in your lane and a shot you fired at it on the same step resolve in the
+  // order they actually happened: the shot moved first.
+  if (game.player.alive) {
+    const cause = contactWithPlayer(game);
+    if (cause && killPlayer(game, cause)) beginDying(game);
+  }
+
+  if (!game.player.alive && game.phase === 'playing') beginDying(game);
+
+  // Combo last: a kill this step is scored at the multiplier it arrived at,
+  // and the window it opens applies from the next step onward.
+  updateCombo(game, dt);
+
+  if (game.player.alive && waveCleared(game)) beginWarp(game);
+}
+
+function beginDying(game) {
+  resetCombo(game);
+  clearShots(game);
+  clearCapsules(game);
+  game.powerup = null;
+  setPhase(game, 'dying', DYING_TIME);
+  // Applied after setPhase, which zeroes it. See setPhase's docstring.
+  game.freeze = 0.14;
+}
+
+function updateDying(game, dt) {
+  // The tube keeps moving while you burn — the wave does not politely wait.
+  updateEnemies(game, dt);
+  if (game.boss) updateBoss(game, dt);
+  updateEnemyShots(game, dt);
+  if (game.phaseTimer > 0) return;
+
+  game.lives -= 1;
+  if (game.lives > 0) {
+    // Retry the same wave. `fresh: false` keeps the spikes.
+    startLevel(game, game.level, false);
+    return;
+  }
+  endRun(game);
+}
+
+function endRun(game) {
+  game.events.push('gameOver');
+  if (isHighScore(game.score, game.highScores)) {
+    game.initials = ['A', 'A', 'A'];
+    game.initialIndex = 0;
+    game.initialsCooldown = 0.25;
+    setPhase(game, 'enterScore');
+  } else {
+    setPhase(game, 'gameOver', GAME_OVER_TIME);
+  }
+}
+
+/**
+ * The victory lap, and the one time your own leftover spikes can kill you.
+ * You ride the tube from the rim to the far end and can still steer, so a
+ * well full of spikes is a lane-picking puzzle rather than a coin flip.
+ */
+function beginWarp(game) {
+  game.stats.waves += 1;
+  clearShots(game);
+  game.player.depth = 0;
+  setPhase(game, 'warp', WARP_TIME);
+  game.events.push('warpStart');
+}
+
+function updateWarp(game, input, dt) {
+  const p = game.player;
+  movePlayer(game, input, dt);
+  updateCapsules(game, dt);
+  updatePowerup(game, dt);
+
+  p.depth = Math.min(1, p.depth + dt / WARP_TIME);
+  if (p.depth > 0.05 && game.waveRng() < 0.35) {
+    game.fx.push({ kind: 'warp', u: p.lane + 0.5, depth: p.depth });
+  }
+
+  const h = game.spikes[p.lane] ?? 0;
+  if (h >= SPIKE_MIN && p.depth >= spikeTip(h)) {
+    if (killPlayer(game, 'spike')) {
+      beginDying(game);
+      return;
+    }
+    // A shield got you through. Flatten the spike so you are not killed
+    // again on the very next step by the same one.
+    game.spikes[p.lane] = 0;
+  }
+
+  if (p.depth >= 1) {
+    const cleared = game.well.lanes - spikesRemaining(game);
+    award(game, levelBonus(game.level), 'levelBonus');
+    if (cleared > 0) award(game, cleared * 25, 'spikeBonus');
+    startLevel(game, game.level + 1, true);
+  }
+}
+
+/** Initials entry: up/down cycle a letter, left/right pick the slot. */
+function updateEnterScore(game, input, dt) {
+  if (game.initialsCooldown > 0) {
+    game.initialsCooldown = Math.max(0, game.initialsCooldown - dt);
+    return;
+  }
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ .';
+  const cycle = step => {
+    const cur = letters.indexOf(game.initials[game.initialIndex]);
+    const next = (cur + step + letters.length) % letters.length;
+    game.initials[game.initialIndex] = letters[next];
+    game.events.push('menu');
+  };
+  if (input.pressed('up')) cycle(1);
+  if (input.pressed('down')) cycle(-1);
+  if (input.pressed('left') && game.initialIndex > 0) {
+    game.initialIndex -= 1;
+    game.events.push('menu');
+  }
+  if (input.pressed('right') && game.initialIndex < INITIALS_LEN - 1) {
+    game.initialIndex += 1;
+    game.events.push('menu');
+  }
+  if (input.pressed('fire') || input.pressed('start')) {
+    game.highScores = recordScore(
+      game.initials.join(''), game.score, game.level, game.highScores,
+    );
+    game.events.push('scoreSaved');
+    setPhase(game, 'gameOver', GAME_OVER_TIME);
+  }
+}
+
+function updateGameOver(game) {
+  if (game.phaseTimer > 0) return;
+  game.highScores = loadScores();
+  setPhase(game, 'attract');
+  game.events.push('attract');
+}
+
+// --- readouts for the renderer ---------------------------------------------
+
+/** 0..1 zoom factor for the level-in flourish. 1 = fully arrived. */
+export function levelInProgress(game) {
+  if (game.phase !== 'levelIn') return 1;
+  return 1 - game.phaseTimer / LEVEL_IN_TIME;
+}
+
+export function isPlayable(game) {
+  return game.phase === 'playing' || game.phase === 'levelIn' || game.phase === 'warp';
+}
+
+export { isBossLevel, spikeTip };
