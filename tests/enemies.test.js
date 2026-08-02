@@ -167,7 +167,10 @@ test('a pulsar kills down its whole lane, from any depth', () => {
   g.player.lane = 3;
   g.player.lanePos = 3;
   const e = spawnEnemy(g, 'pulsar', 3, { pulseT: PULSE_PERIOD - 0.01, depth: 0.9 });
-  assert.equal(contactWithPlayer(g), 'pulsar');
+  const hit = contactWithPlayer(g);
+  assert.equal(hit.cause, 'pulsar');
+  assert.equal(hit.enemy, e);
+  assert.equal(hit.grab, false, 'a pulsar kills at range; it does not seize the claw');
   g.player.lane = 4;
   g.player.lanePos = 4;
   assert.equal(contactWithPlayer(g), null);
@@ -190,7 +193,9 @@ test('only rim-level threats make contact, and spikers and tankers never do', ()
   const far = spawnEnemy(g, 'flipper', 2, { depth: 0.5 });
   assert.equal(contactWithPlayer(g), null);
   far.depth = 0;
-  assert.equal(contactWithPlayer(g), 'flipper');
+  const hit = contactWithPlayer(g);
+  assert.equal(hit.cause, 'flipper');
+  assert.equal(hit.grab, true, 'a flipper at the rim seizes the claw');
 
   const g2 = mkGame(12);
   g2.player.lane = 2;
@@ -221,8 +226,55 @@ test('the first superzapper of a wave clears the tube; the second takes one', ()
   assert.equal(superzap(g), 1);
   assert.equal(g.enemies.length, 3);
   assert.equal(g.zapCharges, 0);
-  // The nearest one — the one about to kill you — is the one that goes.
-  assert.ok(!g.enemies.some(e => e.depth < 0.35));
+});
+
+test('the second superzapper takes a random enemy, not the most convenient one', () => {
+  // Deliberately NOT the nearest. Nearest-first would make the second charge
+  // a reliable panic button; the arcade's second charge is close to useless,
+  // and that is what stops the button from being the whole game.
+  const taken = new Set();
+  for (let seed = 0; seed < 40; seed++) {
+    const g = mkGame(12, seed);
+    g.zapUsedThisWave = true;
+    g.zapCharges = 1;
+    for (let i = 0; i < 4; i++) spawnEnemy(g, 'flipper', i, { depth: 0.9 - i * 0.2 });
+    const before = g.enemies.map(e => e.depth);
+    superzap(g);
+    const after = new Set(g.enemies.map(e => e.depth));
+    taken.add(before.findIndex(d => !after.has(d)));
+  }
+  assert.ok(taken.size > 1, `always killed the same slot: ${[...taken]}`);
+});
+
+test('a spiker left alone graduates into a tanker', () => {
+  // The arcade's escalation: ignoring a spiker is supposed to cost you, not
+  // hand you a stationary fifty points that gets less dangerous every pass.
+  const g = mkGame(8, 3);
+  g.spikes.fill(0);
+  const e = spawnEnemy(g, 'spiker', 3, { limit: SPIKER_LIMIT });
+  let sawTanker = false;
+  for (let i = 0; i < Math.round(120 / DT) && !sawTanker; i++) {
+    updateEnemies(g, DT);
+    sawTanker = g.enemies.some(x => x.type === 'tanker');
+  }
+  assert.ok(sawTanker, 'spiker never became a tanker');
+  assert.ok(!g.enemies.includes(e), 'the spiker itself should be gone');
+});
+
+test('a fuseball pays more the closer to the rim you take it', () => {
+  const near = mkGame(12);
+  const mid = mkGame(12);
+  const far = mkGame(12);
+  damageEnemy(near, spawnEnemy(near, 'fuseball', 1, { depth: 0.1 }), 'shot');
+  damageEnemy(mid, spawnEnemy(mid, 'fuseball', 1, { depth: 0.45 }), 'shot');
+  damageEnemy(far, spawnEnemy(far, 'fuseball', 1, { depth: 0.9 }), 'shot');
+  assert.equal(far.score, POINTS.fuseball);
+  assert.equal(mid.score, POINTS.fuseball * 2);
+  assert.equal(near.score, POINTS.fuseball * 3);
+  // Nothing else is tiered.
+  const flip = mkGame(12);
+  damageEnemy(flip, spawnEnemy(flip, 'flipper', 1, { depth: 0.1 }), 'shot');
+  assert.equal(flip.score, POINTS.flipper);
 });
 
 test('the superzapper does nothing with no charges left', () => {

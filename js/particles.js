@@ -22,6 +22,9 @@ const BURSTS = {
   boom: { n: 14, ttl: [0.35, 0.75], du: 2.6, dd: 0.55, size: [1.2, 2.6] },
   spark: { n: 5, ttl: [0.14, 0.3], du: 1.5, dd: 0.3, size: [1, 1.8] },
   bossDown: { n: 34, ttl: [0.5, 1.2], du: 4.5, dd: 0.9, size: [1.5, 3.4] },
+  // Your own death. Deliberately larger and longer-lived than `boom`: losing a
+  // life should not look like killing a flipper.
+  playerBoom: { n: 30, ttl: [0.6, 1.3], du: 3.6, dd: 0.8, size: [1.4, 3.2] },
   bossPhase: { n: 18, ttl: [0.3, 0.7], du: 5.5, dd: 0.25, size: [1.2, 2.4] },
   pickup: { n: 10, ttl: [0.25, 0.5], du: 2.2, dd: 0.4, size: [1, 2] },
   shield: { n: 16, ttl: [0.25, 0.55], du: 3.4, dd: 0.35, size: [1.2, 2.2] },

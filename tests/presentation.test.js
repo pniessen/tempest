@@ -275,6 +275,30 @@ test('no well colour sits close enough to an entity colour to be confused', () =
   }
 });
 
+test('no two entity colours are close enough to be confused with each other', () => {
+  // The well-vs-entity check above was only half the problem: `shot` and
+  // `fuseball` were both #ffffff, RGB distance zero, and no test looked. The
+  // fuseball is the one enemy with an invulnerability window, so mistaking one
+  // for your own shot is the single most expensive confusion on screen.
+  const rgb = h => [
+    parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16),
+  ];
+  const dist = (a, b) => {
+    const [x, y, z] = rgb(a);
+    const [p, q, r] = rgb(b);
+    return Math.hypot(x - p, y - q, z - r);
+  };
+  const entries = Object.entries(ENTITY_COLORS);
+  const MIN = 80;
+  for (let i = 0; i < entries.length; i++) {
+    for (let j = i + 1; j < entries.length; j++) {
+      const d = dist(entries[i][1], entries[j][1]);
+      assert.ok(d >= MIN,
+        `${entries[i][0]} and ${entries[j][0]} are only ${d.toFixed(0)} apart`);
+    }
+  }
+});
+
 test('the well palette is long enough to keep shape and colour out of lockstep', () => {
   // 7 colours against 16 shapes: coprime, so the pairing runs 112 levels.
   const gcd = (a, b) => (b ? gcd(b, a % b) : a);

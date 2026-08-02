@@ -39,6 +39,8 @@ const SPEED = {
 
 /** Shallowest depth a spiker will climb to. It never reaches you. */
 export const SPIKER_LIMIT = 0.18;
+/** Trips out to the far end before a spiker becomes a tanker. */
+export const SPIKER_PASSES = 3;
 /** Pulsar beat: full cycle, and how much of the tail of it is lethal. */
 export const PULSE_PERIOD = 1.7;
 export const PULSE_HOT = 0.42;
@@ -64,6 +66,7 @@ export function createEnemy(game, type, lane, opts = {}) {
     // spiker
     dir: 1,
     limit: opts.limit ?? SPIKER_LIMIT,
+    passes: 0,
     // fuseball
     transit: null,
     bob: 1,
@@ -270,9 +273,20 @@ function updateSpiker(game, e, dt) {
   } else if (e.dir < 0 && e.depth >= 1) {
     e.depth = 1;
     e.dir = 1;
+    e.passes += 1;
     // Each pass out to the far end shortens the next climb, so a spiker left
     // alone tops out instead of sawing at full stroke forever.
     e.limit = Math.min(0.62, e.limit + 0.09);
+    // ...and after three passes it graduates into a tanker, exactly as the
+    // arcade's does. Leaving a spiker alone is supposed to cost you: without
+    // this it is a stationary fifty points that only ever gets less dangerous.
+    if (e.passes >= SPIKER_PASSES) {
+      e.dead = true;
+      spawnEnemy(game, 'tanker', e.lane, {
+        depth: 1, spawned: true, cargo: tankerCargo(game),
+      });
+      game.events.push('split');
+    }
   }
   // The spike reaches as far up the tube as the spiker has ever climbed.
   const want = Math.min(MAX_SPIKE, 1 - e.depth);
@@ -395,6 +409,21 @@ export function enemyLanes(game, e) {
 export const HIT_DEPTH = 0.055;
 
 /**
+ * What an enemy is worth right now. Flat for everything except the fuseball,
+ * which the arcade pays 250/500/750 for depending on how close to the rim you
+ * take it. That tier is the whole risk/reward of the fuseball — it is the one
+ * enemy you are rewarded for letting come to you — and flattening it to 250
+ * threw the design away.
+ */
+export function pointsFor(e) {
+  const base = POINTS[e.type] ?? 100;
+  if (e.type !== 'fuseball') return base;
+  if (e.depth < 0.3) return base * 3;
+  if (e.depth < 0.6) return base * 2;
+  return base;
+}
+
+/**
  * Apply one hit. Handles scoring, the combo link, splitting and capsule
  * drops. `source` is 'shot' | 'zap' | 'boss' and only affects presentation.
  *
@@ -409,7 +438,7 @@ export function damageEnemy(game, e, source = 'shot') {
   }
   e.dead = true;
 
-  award(game, POINTS[e.type] ?? 100, e.type);
+  award(game, pointsFor(e), e.type);
   comboHit(game);
   game.fx.push({ kind: 'boom', u: e.u, depth: e.depth });
   game.events.push(source === 'zap' ? 'zapKill' : 'kill');
@@ -480,9 +509,11 @@ export function superzap(game) {
     return n;
   }
 
-  let nearest = live[0];
-  for (const e of live) if (e.depth < nearest.depth) nearest = e;
-  const killed = damageEnemy(game, nearest, 'zap') ? 1 : 0;
+  // A RANDOM enemy, not the nearest. Picking the nearest would make the
+  // second charge a reliable get-out-of-jail card; the arcade's is close to
+  // useless, and that uselessness is what stops the button being the game.
+  const victim = live[randInt(game.waveRng, live.length)];
+  const killed = damageEnemy(game, victim, 'zap') ? 1 : 0;
   game.enemies = game.enemies.filter(e => !e.dead);
   return killed;
 }
@@ -490,19 +521,28 @@ export function superzap(game) {
 // --- contact ----------------------------------------------------------------
 
 /**
- * Anything at the rim that is touching the player's lane, plus any pulsar
- * currently electrifying it from any depth. Returns the cause string for
- * killPlayer, or null.
+ * Anything at the rim touching the player's lane, plus any pulsar currently
+ * electrifying it from any depth.
+ *
+ * @returns {{cause:string, enemy:object, grab:boolean}|null}
+ *   `grab` marks the arcade's flipper capture: a flipper that lands on you
+ *   does not kill you outright, it seizes the claw and drags it down the tube
+ *   first. Only flippers do it. A pulsar kills at range down its whole lane,
+ *   which is not a grab, and a fuseball just detonates.
  */
 export function contactWithPlayer(game) {
   const p = game.player;
   if (!p.alive) return null;
   for (const e of game.enemies) {
     if (e.dead) continue;
-    if (isPulsing(e) && laneOfU(game.well, e.u) === p.lane) return 'pulsar';
+    if (isPulsing(e) && laneOfU(game.well, e.u) === p.lane) {
+      return { cause: 'pulsar', enemy: e, grab: false };
+    }
     if (e.depth > RIM_DEPTH * 3) continue;
     if (e.type === 'spiker' || e.type === 'tanker') continue;
-    if (enemyLanes(game, e).includes(p.lane)) return e.type;
+    if (enemyLanes(game, e).includes(p.lane)) {
+      return { cause: e.type, enemy: e, grab: e.type === 'flipper' };
+    }
   }
   return null;
 }

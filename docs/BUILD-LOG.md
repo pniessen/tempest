@@ -98,9 +98,10 @@ kills only through its shots and its escorts, both of which you can dodge.
   No `image-rendering: pixelated`; lines want normal smoothing.
 - **Nothing is filled.** Quadrascan was an X-Y monitor — the beam is steered
   point to point, and a filled shape is not a thing it can draw. `beam()`
-  strokes each path three times (wide/faint, mid, bright core) in `lighter`
-  blend. `ctx.stroke()` does not consume the path, so that is one path build
-  and three rasterisations.
+  strokes each path up to three times (wide/faint, mid, bright core) in
+  `lighter` blend. `ctx.stroke()` does not consume the path, so that is one
+  path build and N rasterisations. The well and the particle spray take two
+  passes rather than three; see the performance note at the end.
 - **Phosphor persistence** comes from an incomplete clear
   (`rgba(0,0,0,0.42)`), which is both authentic to a long-persistence tube and
   the cheapest motion blur ever invented. Hard clear when the CRT toggle is
@@ -119,7 +120,8 @@ were wrong on the first render and are worth not re-breaking:
   been picked purely to divide each outline's corner structure. They now also
   have to land in a 35-70px band — see the note on the `SHAPES` table. `plus`
   went 12 -> 24, `hex` 12 -> 18, `square` 16 -> 20, `flat`/`vee`/`trapezoid`
-  16 -> 12.
+  16 -> 12. A THIRD constraint was added in the review pass below: lane
+  radius, which lane width cannot see.
 - **Silhouettes were sheared.** A drawing frame's outward axis was the radial
   direction from the vanishing point; on any well with corners that is not
   perpendicular to the lane, and the claw came out as a parallelogram with one
@@ -138,7 +140,7 @@ wave before the ring appears.
 
 ## Testing conventions
 
-- Run with `node --test tests/*.test.js`. **222 tests, all green.**
+- Run with `node --test tests/*.test.js`. **237 tests, all green.**
 - `tests/helpers.js` is shared scaffolding and deliberately not named
   `*.test.js`. `mkGame()` gives a level parked in `playing` with the tube
   emptied and both signal channels drained, so a test counting cues counts its
@@ -165,7 +167,9 @@ wave before the ring appears.
 `FAR_SCALE` 0.14, `DEPTH_K` 1.5, `SHOT_SPEED` 1.9 depth/s, `ENEMY_SHOT_SPEED`
 0.82, `LANE_SPEED` 9.5 lanes/s, `HIT_DEPTH` 0.055, `MAX_SPIKE` 0.86,
 `ZAP_CHARGES` 2/wave, `SEGMENTS` 8, boss depth band 0.42-0.8, boss every 5
-waves, extra life every 25,000, combo window 2.4s to a x8 cap.
+waves, extra life every 25,000 (the arcade's is 10,000 — the combo multiplier
+inflates scores well past arcade rates), combo window 2.4s to a x8 cap,
+`SCORE_LOG_LIMIT` 512, start waves 1/6/11.
 
 ## Open threads
 
@@ -177,3 +181,93 @@ waves, extra life every 25,000, combo window 2.4s to a x8 cap.
   one is ever wanted it belongs in `updateBed`, not in a new module.
 - The `slow` power-up scales enemies and enemy shots but not the boss's spin.
   Arguably it should.
+
+---
+
+## Review pass (2026-08-02, after the first push)
+
+An independent review of the shipped build found bugs that the test suite,
+including the reachability suite, did not. Every one of them lived in a place
+the existing invariants did not reach. Recorded here because the *pattern* is
+the lesson, not the individual fixes.
+
+### Two verification failures of my own
+
+**The touch UI could never activate, and the check that said it worked forced
+the thing that was broken.** `#touch-ui` is `display: none` until `body.touch`
+exists, and the only code adding that class ran from `touchstart` handlers
+bound to elements *inside* that hidden container. A `display:none` subtree does
+not hit-test, so those handlers could never fire — the game was unplayable on
+every phone. The mobile screenshot check that "verified" the layout did
+`document.body.classList.add('touch')` before measuring: it proved the layout
+and never touched the activation. That is the same failure as testing a boss
+hitbox by hand-placing a shot inside it, one layer up in the stack. The listener
+is now on the WINDOW, and `tests/` cannot cover it — the browser check no longer
+forces the class, which is the only reason it would catch a regression.
+
+**The test named "a long run stays bounded" missed the only array that grew.**
+It asserted caps on four collections by name; `game.scoreEvents` was not among
+them and reached ~4,300 records / 279 KB after half an hour of an endless game.
+It now enumerates every array on the game object and fails on any that has no
+declared cap, so the next one cannot be forgotten the same way.
+
+### The other findings
+
+- **Lane WIDTH was constrained; lane RADIUS was not.** Depth is drawn along the
+  radius from the vanishing point, so a lane sitting near that point has almost
+  no depth to draw along. `bowtie`'s waist passed 19px from the centre — 16px of
+  travel against the circle's 118px — while passing the width check at a
+  comfortable 66px. See geometry.js; `bowtie` was replaced, `steps` and
+  `trapezoid` reshaped, and the constraint is now a test.
+- **The boss death beat was an infinite score/life loop.** The 0.9s between the
+  last segment dying and the payout was still phase `playing`, with the boss's
+  shots and escorts live. Dying in it paid the bounty *and* rebuilt a
+  full-health Hydra. The payout now lands on the killing hit and
+  `game.bossDefeated` stops the rebuild.
+- **Dying during the warp silently revived you.** `updatePlaying` had a
+  belt-and-braces `if (!alive)`; `updateWarp` had none, so a death from any
+  source but its own spike check completed the warp, paid the bonus and
+  advanced the level for free.
+- **`shot` and `fuseball` were both `#ffffff`.** The colour-separation test
+  measured well-vs-entity and never entity-vs-entity. Of everything on screen
+  the fuseball is the worst one to lose, because it is the only enemy with an
+  invulnerability window. Both matrices are now measured.
+- **VETERAN started on wave 5, which is a boss wave.** Now 6, and a test pins
+  that no start mode lands on one.
+- **Initials entry was unfinishable on touch** — no up/down exists there, so a
+  phone player could only ever submit AAA. ZAP now doubles as the letter key.
+- **`fire()` carried a guard for a state the game cannot produce.** `MAX_SPIKE`
+  is 0.86, so a spike can never reach the rim — and must not be able to, or a
+  lane you cannot fire into would be a lane you cannot clear. The dead branch is
+  gone; the reason it must stay impossible is now the test.
+
+### Death now has an animation, because it had almost none
+
+`shouldDrawPlayer` carried a comment promising a blink-out and then returned
+`false`, so the claw vanished on the exact frame of death — total feedback was
+one flipper-sized particle burst over a 1.5s phase that was otherwise a static,
+silent, empty tube, with the life counter not moving until the very end.
+
+Fixed by implementing the arcade's **flipper capture**: a flipper that reaches
+you seizes the claw and hauls it the length of the tube, strobing, before it
+detonates. It is the original's most recognisable death and it is exactly the
+missing second and a half. Lives are also decremented at `beginDying` now, so
+the HUD reacts on the frame you die.
+
+### Other authenticity gaps closed
+
+Spikers graduate into tankers after three passes; fuseballs pay 250/500/750 by
+how near the rim you take them; the second superzapper charge takes a random
+enemy rather than the nearest, which was strictly stronger than the arcade and
+contradicted the comment above it. Still deliberately divergent, and now
+recorded as such: **extra life every 25,000 rather than the arcade's 10,000**,
+because the combo multiplier inflates scores well past arcade rates.
+
+### Performance
+
+Measured (software-rasterised, so ratios not absolutes): `beam()` was 84% of
+the frame, and its widest halo pass alone 40%, because blended area grows with
+the SQUARE of line width. The single biggest consumer was the well — explicitly
+the dimmest thing on screen. `beam()` now takes a `passes` argument and the two
+highest-area, lowest-salience path sets (the well, the particle spray) draw two
+passes instead of three. Everything the player aims at keeps all three.

@@ -6,12 +6,14 @@ import {
   shotLimit, spinFrom, LANE_SPEED, MAX_SHOTS, RAPID_SHOTS, FIRE_COOLDOWN,
 } from '../js/player.js';
 import { createGame, startLevel, setPhase } from '../js/state.js';
+import { MAX_SPIKE, blockedBySpike } from '../js/spikes.js';
 
 const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
 
 test('a new player is a documented shape', () => {
   assert.deepEqual(createPlayer(), {
     lanePos: 0, lane: 0, cooldown: 0, alive: true, deathCause: null, depth: 0,
+    captor: null, exploded: false,
   });
 });
 
@@ -114,13 +116,19 @@ test('spread wraps round a closed well', () => {
   assert.deepEqual(g.shots.map(s => s.lane).sort((a, b) => a - b), [0, 1, g.well.lanes - 1]);
 });
 
-test('a lane blocked to the rim by a spike cannot be fired into', () => {
+test('a spike can never block a lane all the way to the rim', () => {
+  // MAX_SPIKE is below 1 on purpose, and it is load-bearing: a lane you cannot
+  // fire into is a lane you cannot clear, so a spike reaching depth 0 in front
+  // of you would be an unrecoverable soft-lock. fire() used to carry a guard
+  // for that state; the state cannot occur, and the guard was dead code that
+  // only a test hand-setting an impossible height could reach.
   const g = mkGame(1);
   placePlayer(g, 3);
-  g.spikes[3] = 1;
-  assert.equal(fire(g), 0);
-  assert.equal(g.shots.length, 0);
-  assert.equal(g.player.cooldown, 0, 'a refused shot must not burn the cooldown');
+  g.spikes[3] = MAX_SPIKE;
+  assert.ok(MAX_SPIKE < 1);
+  assert.ok(!blockedBySpike(g, 3, 0), 'the rim must always be firable');
+  assert.equal(fire(g), 1);
+  assert.equal(g.shots.length, 1);
 });
 
 test('a dead player neither moves nor fires', () => {
@@ -163,7 +171,10 @@ test('placePlayer resets the whole claw, including a warp in progress', () => {
   placePlayer(g, 2);
   assert.deepEqual(
     { ...g.player },
-    { lanePos: 2, lane: 2, cooldown: 0, alive: true, deathCause: null, depth: 0 },
+    {
+      lanePos: 2, lane: 2, cooldown: 0, alive: true, deathCause: null, depth: 0,
+      captor: null, exploded: false,
+    },
   );
 });
 

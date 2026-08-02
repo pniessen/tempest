@@ -184,6 +184,12 @@ export function createAudio(contextFactory = defaultContextFactory) {
       burst(0.55, { freq: 60, to: 5000, gain: 0.4, q: 3 });
       tone(90, 0.5, { to: 1400, type: 'sawtooth', gain: 0.2 });
     },
+    // The claw being seized — a rising alarm, distinct from the detonation
+    // that follows it a second later.
+    captured: () => {
+      tone(180, 0.9, { to: 900, type: 'sawtooth', gain: 0.26 });
+      burst(0.9, { freq: 400, to: 2600, gain: 0.24, q: 2.5 });
+    },
     playerDeath: () => {
       burst(0.8, { freq: 1800, to: 60, gain: 0.45, q: 0.8 });
       tone(400, 0.7, { to: 40, type: 'sawtooth', gain: 0.3 });

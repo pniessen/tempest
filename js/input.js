@@ -67,6 +67,17 @@ export function createInput(touchRoot) {
     if (!document.body.classList.contains('touch')) document.body.classList.add('touch');
   };
 
+  // Bound on the WINDOW, and this is the only reason the touch UI is ever
+  // reachable. #touch-ui is display:none until <body> gets the class, and a
+  // display:none subtree does not hit-test — so the handlers below, which are
+  // all bound to children of it, can never fire on their own. Revealing the
+  // controls from inside the hidden controls is a deadlock: the game shipped
+  // once with exactly that, and was unplayable on every phone.
+  //
+  // Left permanently attached rather than {once:true} so a stray first touch
+  // outside any control still counts. markTouch is idempotent.
+  addEventListener('touchstart', markTouch, { passive: true });
+
   if (touchRoot) {
     bindButton(touchRoot.querySelector('#btn-fire'), 'fire', set, markTouch);
     bindButton(touchRoot.querySelector('#btn-zap'), 'zap', set, markTouch);

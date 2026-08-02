@@ -44,11 +44,20 @@ export const MAX_LIVES = 6;
  */
 const NO_COMBO = new Set(['levelBonus', 'spikeBonus', 'lifeBonus']);
 
+/**
+ * How many score records to keep. The log is a debugging and testing aid,
+ * nothing reads it at runtime, and the game is endless — left uncapped it
+ * reached 4,300 records / 279 KB after half an hour and kept climbing. Old
+ * entries are dropped from the front.
+ */
+export const SCORE_LOG_LIMIT = 512;
+
 export function award(game, base, tag) {
   const mult = NO_COMBO.has(tag) ? 1 : (game.combo?.mult ?? 1);
   const gained = Math.round(base * mult);
   game.score += gained;
   game.scoreEvents.push({ tag, base, mult, gained, score: game.score });
+  if (game.scoreEvents.length > SCORE_LOG_LIMIT) game.scoreEvents.shift();
   checkExtraLife(game);
   return gained;
 }

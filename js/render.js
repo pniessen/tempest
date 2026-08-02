@@ -38,6 +38,7 @@ const CRT_KEY = 'tempest-crt';
  */
 export const FX_TABLE = {
   boom: { burst: 'boom', shake: 5 },
+  playerBoom: { burst: 'playerBoom', shake: 9 },
   spark: { burst: 'spark', shake: 0 },
   bossDown: { burst: 'bossDown', shake: 11 },
   bossPhase: { burst: 'bossPhase', shake: 4 },
@@ -88,29 +89,42 @@ export function toggleCrt(r) {
 // --- the beam ---------------------------------------------------------------
 
 /**
- * Stroke whatever is in the current path as a lit vector line. Three passes,
- * additively blended: a wide faint halo, a mid glow, then the bright core.
+ * Stroke whatever is in the current path as a lit vector line. Up to three
+ * passes, additively blended: a wide faint halo, a mid glow, then the bright
+ * core. `ctx.stroke()` does not consume the path, so this costs one path build
+ * and N rasterisations rather than N of each.
  *
- * `ctx.stroke()` does not consume the path, so this costs one path build and
- * three rasterisations rather than three of each.
+ * `passes` exists because this is where the frame goes — measured, the beam is
+ * 84% of it, and the outermost halo alone is 40%, because blended area grows
+ * with the SQUARE of line width. Two passes is barely distinguishable on
+ * something already drawn faint, so the two highest-area, lowest-salience path
+ * sets — the well and the particle spray — ask for 2 and everything the player
+ * actually aims at keeps 3.
  */
-function beam(ctx, color, width, alpha = 1) {
+function beam(ctx, color, width, alpha = 1, passes = 3) {
   ctx.globalCompositeOperation = 'lighter';
   ctx.strokeStyle = color;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.globalAlpha = 0.13 * alpha;
-  ctx.lineWidth = width * 3.2;
-  ctx.stroke();
-  ctx.globalAlpha = 0.26 * alpha;
-  ctx.lineWidth = width * 1.7;
-  ctx.stroke();
+  if (passes >= 3) {
+    ctx.globalAlpha = 0.13 * alpha;
+    ctx.lineWidth = width * 3.2;
+    ctx.stroke();
+  }
+  if (passes >= 2) {
+    ctx.globalAlpha = 0.26 * alpha;
+    ctx.lineWidth = width * 1.7;
+    ctx.stroke();
+  }
   ctx.globalAlpha = alpha;
   ctx.lineWidth = width;
   ctx.stroke();
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = 'source-over';
 }
+
+/** Passes for the two path sets that dominate fill rate. See beam(). */
+const SCENERY_PASSES = 2;
 
 // --- tube-space frames ------------------------------------------------------
 
@@ -222,6 +236,11 @@ export const ENEMY_SHAPE = {
   ],
 };
 
+/** The magenta core marking a tanker that is carrying a capsule. */
+const TANKER_CARGO_SHAPE = [
+  [[0, -0.4], [0.42, 0], [0, 0.4], [-0.42, 0], [0, -0.4]],
+];
+
 const SHOT_SHAPE = [
   [[-0.32, 0], [0.32, 0]],
   [[0, -0.3], [0, 0.3]],
@@ -309,6 +328,7 @@ function consumeFx(r, game) {
 }
 
 function fxColor(kind, game) {
+  if (kind === 'playerBoom') return ENTITY_COLORS.player;
   if (kind === 'bossDown' || kind === 'bossPhase') return ENTITY_COLORS.boss;
   if (kind === 'pickup') return ENTITY_COLORS.capsule;
   if (kind === 'shield') return '#8fe6ff';
@@ -333,6 +353,7 @@ function drawWorld(ctx, r, game) {
   }
 
   drawWell(ctx, game, zoom);
+  if (game.phase === 'warp') drawWarpLane(ctx, game);
   drawSpikes(ctx, game);
   drawCapsules(ctx, game);
   drawEnemies(ctx, r, game);
@@ -351,8 +372,10 @@ function shouldDrawPlayer(game) {
     return false;
   }
   if (game.player.alive) return true;
-  // Blink out over the dying phase rather than vanishing on the frame of death.
-  return false;
+  // A flipper capture drags the claw down the tube before it detonates, so it
+  // stays on screen for the whole drag — that IS the death animation. Every
+  // other death blows up where it stands and the claw goes with it.
+  return game.player.captor !== null && !game.player.exploded;
 }
 
 function drawWell(ctx, game, zoom) {
@@ -370,7 +393,7 @@ function drawWell(ctx, game, zoom) {
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
   }
-  beam(ctx, color, 0.9, 0.4 * (0.4 + 0.6 * zoom));
+  beam(ctx, color, 0.9, 0.4 * (0.4 + 0.6 * zoom), SCENERY_PASSES);
 
   // The far end, and then the rim on top of it and brighter — the rim is the
   // line the player actually reads their position against.
@@ -382,7 +405,7 @@ function drawWell(ctx, game, zoom) {
       else ctx.lineTo(p.x, p.y);
     }
     if (well.closed) ctx.closePath();
-    beam(ctx, color, w, a * (0.4 + 0.6 * zoom));
+    beam(ctx, color, w, a * (0.4 + 0.6 * zoom), SCENERY_PASSES);
   }
 
   // A pulsar electrifies its entire lane, from the far end to the rim. Drawn
@@ -450,13 +473,21 @@ function drawEnemies(ctx, r, game) {
       alpha = 0.45 + 0.55 * charge;
       width = 1.4 + 1.4 * charge;
       if (isPulsing(e)) color = '#ffffff';
-    } else if (e.type === 'tanker' && e.carriesCapsule) {
-      color = ENTITY_COLORS.capsule;
     }
 
     ctx.beginPath();
     pathShapes(ctx, f, shape, 0.9);
     beam(ctx, color, width + 0.3, alpha);
+
+    // A tanker carrying a capsule keeps its own purple and gets a magenta
+    // core, rather than being recoloured wholesale — drawn entirely in the
+    // pickup colour it read as a loose capsule, i.e. a threat disguised as a
+    // reward.
+    if (e.type === 'tanker' && e.carriesCapsule) {
+      ctx.beginPath();
+      pathShapes(ctx, f, TANKER_CARGO_SHAPE, 0.9);
+      beam(ctx, ENTITY_COLORS.capsule, 1.2, alpha);
+    }
   }
 }
 
@@ -546,19 +577,51 @@ function drawPlayer(ctx, r, game) {
   const f = frameAt(game.well, p.lane + 0.5, p.depth, 0.5);
   const shielded = game.powerup?.type === 'shield';
 
+  // Down the tube the claw shrinks with everything else, which is right during
+  // play and wrong during the warp and a capture: those are the two moments it
+  // IS the thing you are watching, and at depth 1 it was a smudge smaller and
+  // dimmer than the spikes it is supposed to be dodging. Scaled back up to a
+  // floor of ~55% of rim size.
+  const away = game.phase === 'warp' || p.captor !== null;
+  const scale = away ? Math.max(1, 0.55 / depthScale(p.depth)) : 1;
+  const captured = p.captor !== null;
+
   // The same silhouette hud.js draws for the life counter. One definition, so
   // the icon can never drift from the ship it stands for.
   ctx.beginPath();
-  pathShape(ctx, f, CLAW_PATH);
-  beam(ctx, ENTITY_COLORS.player, 2);
+  pathShape(ctx, f, CLAW_PATH, scale);
+  // A captured claw strobes as it is hauled down, so the drag reads as
+  // something happening TO you rather than as flying.
+  const flash = captured && Math.floor(r.time * 18) % 2 === 0;
+  beam(ctx, flash ? '#ffffff' : ENTITY_COLORS.player, captured ? 2.4 : 2);
 
   if (shielded) {
     ctx.beginPath();
     pathShape(ctx, f, [
       [-1.15, 0.95], [-1.15, -0.2], [0, -0.85], [1.15, -0.2], [1.15, 0.95],
-    ]);
+    ], scale);
     beam(ctx, '#8fe6ff', 1.3, 0.55 + 0.35 * Math.sin(r.time * 9));
   }
+}
+
+/**
+ * Light up the lane the player is riding down during the warp. Without it the
+ * phase is a coin flip rather than the lane-picking puzzle it is meant to be:
+ * the claw is small and far away, the spikes it must miss are full-length and
+ * a near-identical green, and there is otherwise nothing on screen saying
+ * which lane is yours.
+ */
+function drawWarpLane(ctx, game) {
+  const well = game.well;
+  const lane = game.player.lane;
+  ctx.beginPath();
+  for (const side of [lane, lane + 1]) {
+    const a = tubePoint(well, side, 0);
+    const b = tubePoint(well, side, TUBE_END);
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+  }
+  beam(ctx, ENTITY_COLORS.player, 1.4, 0.5);
 }
 
 function drawParticles(ctx, r, game) {
@@ -582,7 +645,7 @@ function drawParticles(ctx, r, game) {
       ctx.moveTo(p.x - s, p.y);
       ctx.lineTo(p.x + s, p.y);
     }
-    beam(ctx, color, 1.2, 0.85);
+    beam(ctx, color, 1.2, 0.85, SCENERY_PASSES);
   }
 }
 

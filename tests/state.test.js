@@ -11,7 +11,8 @@ import {
 import { spawnEnemy } from '../js/enemies.js';
 import { killPlayer } from '../js/player.js';
 import { MAX_SPIKE } from '../js/spikes.js';
-import { levelBonus } from '../js/levels.js';
+import { levelBonus, levelSpec } from '../js/levels.js';
+import { SCORE_LOG_LIMIT } from '../js/score.js';
 
 test('a new game sits on the attract screen with a well to look at', () => {
   const g = createGame('rookie', 1);
@@ -333,6 +334,12 @@ test('the simulation never reaches for wall-clock entropy', async () => {
 });
 
 test('a long run stays bounded — nothing accumulates without limit', () => {
+  // This test asserted caps on four arrays and missed the only one that
+  // actually grew. game.scoreEvents is appended to on every scoring event and
+  // read by nothing at runtime; uncapped it reached ~4,300 records / 279 KB
+  // after half an hour of an endless game and was still climbing. Enumerate
+  // the game object rather than a hand-written list, so a future array cannot
+  // be forgotten the same way.
   const g = createGame('rookie', 1);
   startRun(g, 'expert', 99);
   for (let i = 0; i < 20000; i++) {
@@ -340,8 +347,157 @@ test('a long run stays bounded — nothing accumulates without limit', () => {
     g.events.length = 0;
     g.fx.length = 0;
   }
-  assert.ok(g.enemies.length <= 40, `${g.enemies.length} enemies alive`);
-  assert.ok(g.shots.length <= 12, `${g.shots.length} shots`);
-  assert.ok(g.enemyShots.length <= 200, `${g.enemyShots.length} enemy shots`);
-  assert.ok(g.capsules.length <= 40, `${g.capsules.length} capsules`);
+
+  const CAPS = {
+    enemies: 40, shots: 12, enemyShots: 200, capsules: 40,
+    scoreEvents: SCORE_LOG_LIMIT, spikes: 32, initials: 3, highScores: 8,
+    // Both signal channels are drained once per rendered frame — by main.js
+    // in the real loop, and by this test's loop above. The caps are here so a
+    // future array cannot slip in unnoticed, which is the whole point.
+    events: 4096, fx: 4096,
+  };
+  for (const [key, value] of Object.entries(g)) {
+    if (!Array.isArray(value)) continue;
+    const cap = CAPS[key];
+    assert.ok(cap !== undefined, `game.${key} is an array with no declared cap`);
+    assert.ok(value.length <= cap, `game.${key} grew to ${value.length} (cap ${cap})`);
+  }
+  assert.ok(g.score > 0, 'the run should have actually happened');
+});
+
+// --- the flipper capture ----------------------------------------------------
+
+test('a flipper at the rim seizes the claw and drags it down the tube', () => {
+  // The arcade's signature death, and the reason a death is worth watching:
+  // it does not blow you up where you stand, it hauls you the length of the
+  // tube first. Only flippers do it.
+  const g = mkGame(12, 4);
+  g.spikes.fill(0);
+  const flipper = spawnEnemy(g, 'flipper', g.player.lane, { depth: 0 });
+  flipper.atRim = true;
+  step(g, 1);
+
+  assert.equal(g.phase, 'dying');
+  assert.equal(g.player.captor, flipper.id);
+  assert.equal(g.player.exploded, false, 'the explosion is deferred to the end of the drag');
+  assert.equal(countEvents(g, 'captured'), 1);
+  assert.equal(g.player.depth, 0);
+
+  // Partway: hauled down the tube, still intact, flipper riding with it.
+  step(g, Math.round(0.7 / DT));
+  assert.ok(g.player.depth > 0.2, `claw only reached depth ${g.player.depth}`);
+  assert.ok(Math.abs(flipper.depth - g.player.depth) < 1e-9, 'the captor rides down too');
+  assert.equal(flipper.lane, g.player.lane);
+
+  // And then it detonates, once.
+  assert.ok(Number.isFinite(stepUntil(g, x => x.player.exploded, 2)));
+  assert.equal(countEvents(g, 'playerDeath'), 1);
+  assert.ok(g.fx.concat([]).length >= 0);
+});
+
+test('a shot or a spike kills outright — no drag, no delay', () => {
+  const g = mkGame(12, 4);
+  // Leave the wave unspent, or an empty tube clears it and the first step
+  // warps out from under the test instead of playing.
+  g.remaining = 5;
+  g.enemyShots.push({ lane: g.player.lane, depth: 0.05, vd: 1 });
+  assert.ok(Number.isFinite(stepUntil(g, x => !x.player.alive, 2)));
+  assert.equal(g.player.captor, null);
+  assert.equal(g.player.exploded, true, 'a shot detonates on impact');
+});
+
+test('losing the captor mid-drag detonates rather than dragging a ghost', () => {
+  const g = mkGame(12, 4);
+  g.spikes.fill(0);
+  const flipper = spawnEnemy(g, 'flipper', g.player.lane, { depth: 0 });
+  flipper.atRim = true;
+  step(g, 1);
+  assert.equal(g.player.captor, flipper.id);
+
+  g.enemies.length = 0; // superzapper, boss escort, anything
+  // Long enough to outlast beginDying's hit-stop, which freezes the phase
+  // timer along with everything else.
+  assert.ok(Number.isFinite(stepUntil(g, x => x.player.exploded, 1)));
+  assert.equal(g.player.captor, null);
+  assert.equal(g.player.exploded, true);
+  assert.equal(countEvents(g, 'playerDeath'), 1);
+});
+
+test('the life counter drops on the frame you die, not when the phase ends', () => {
+  const g = mkGame(1);
+  g.lives = 3;
+  killPlayer(g, 'shot');
+  step(g, 1);
+  assert.equal(g.lives, 2, 'the HUD must react immediately');
+  assert.ok(Number.isFinite(stepUntil(g, x => x.phase === 'levelIn', 5)));
+  assert.equal(g.lives, 2, 'and must not be charged twice');
+});
+
+// --- warp -------------------------------------------------------------------
+
+test('dying during the warp costs a life instead of silently completing it', () => {
+  const g = mkGame(1);
+  g.remaining = 0;
+  g.spikes.fill(0);
+  step(g, 1);
+  assert.equal(g.phase, 'warp');
+
+  const lives = g.lives;
+  g.player.alive = false; // any death from outside this phase's own spike check
+  step(g, 1);
+  assert.equal(g.phase, 'dying');
+  assert.equal(g.lives, lives - 1);
+  assert.ok(Number.isFinite(stepUntil(g, x => x.phase === 'levelIn', 5)));
+  assert.equal(g.level, 1, 'the level must not advance');
+});
+
+test('a wave is only counted when the warp actually lands', () => {
+  const g = mkGame(8);
+  g.remaining = 0;
+  g.spikes.fill(0);
+  g.spikes[g.player.lane] = MAX_SPIKE;
+  step(g, 1);
+  assert.equal(g.phase, 'warp');
+  stepUntil(g, x => x.phase !== 'warp', WARP_TIME + 1);
+  assert.equal(g.stats.waves, 0, 'a warp that ends on a spike cleared nothing');
+
+  const clean = mkGame(2);
+  clean.remaining = 0;
+  clean.spikes.fill(0);
+  step(clean, 1);
+  stepUntil(clean, x => x.phase === 'levelIn', WARP_TIME + 2);
+  assert.equal(clean.stats.waves, 1);
+});
+
+// --- modes ------------------------------------------------------------------
+
+test('no start mode drops the player straight onto a boss wave', () => {
+  for (const m of MODES) {
+    assert.ok(!levelSpec(m.level).boss,
+      `${m.label} starts on wave ${m.level}, which is a boss wave`);
+  }
+});
+
+test('start modes get harder and pay more for it', () => {
+  for (let i = 1; i < MODES.length; i++) {
+    assert.ok(MODES[i].level > MODES[i - 1].level);
+    assert.ok(MODES[i].bonus > MODES[i - 1].bonus);
+  }
+  assert.equal(MODES[0].bonus, 0);
+});
+
+// --- initials on touch ------------------------------------------------------
+
+test('the superzapper doubles as the letter key so initials work on touch', () => {
+  // The touch UI has spin, fire and zap and nothing else — with up/down the
+  // only way to change a letter, a phone player could only ever submit AAA.
+  const g = mkGame(1);
+  g.highScores = [];
+  g.score = 5000;
+  g.initials = ['A', 'A', 'A'];
+  g.initialIndex = 0;
+  g.initialsCooldown = 0;
+  setPhase(g, 'enterScore');
+  updateGame(g, mkInput({}, ['zap']), DT, 1);
+  assert.equal(g.initials[0], 'B');
 });

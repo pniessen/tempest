@@ -6,7 +6,6 @@
 // the same input snapshot the rest of the sim does.
 
 import { wrapLanePos, wrapLane } from './geometry.js';
-import { blockedBySpike } from './spikes.js';
 
 /** Lanes per second while a direction is held. */
 export const LANE_SPEED = 9.5;
@@ -30,8 +29,13 @@ export function createPlayer() {
     cooldown: 0,
     alive: true,
     deathCause: null,
-    // Warp depth. 0 for all of normal play; the warp phase drives it to 1.
+    // Warp depth. 0 for all of normal play; the warp phase drives it to 1,
+    // and so does a flipper capture (see killPlayer).
     depth: 0,
+    /** Enemy id of the flipper dragging the claw down the tube, if any. */
+    captor: null,
+    /** Set once the drag has ended in the explosion, so it only fires once. */
+    exploded: false,
   };
 }
 
@@ -44,6 +48,8 @@ export function placePlayer(game, lane) {
   p.cooldown = 0;
   p.alive = true;
   p.deathCause = null;
+  p.captor = null;
+  p.exploded = false;
 }
 
 /** Signed spin from the input snapshot: -1, 0 or +1. */
@@ -109,11 +115,14 @@ export function fire(game) {
     }
   }
 
+  // No "is this lane blocked at the rim" guard here. MAX_SPIKE is below 1 on
+  // purpose, so a spike can never reach depth 0 — and it must not be able to,
+  // because a lane you cannot fire into is a lane you cannot clear, and a
+  // maxed spike in front of you would be an unrecoverable soft-lock. A guard
+  // for that state was here and was unreachable; the state cannot happen.
   let made = 0;
   for (const lane of lanes) {
     if (game.shots.length >= shotLimit(game)) break;
-    // A lane whose spike already reaches the rim cannot be fired into at all.
-    if (blockedBySpike(game, lane, 0)) continue;
     game.shots.push({ lane, depth: 0, vd: SHOT_SPEED });
     made += 1;
   }
@@ -127,8 +136,15 @@ export function fire(game) {
 /**
  * Kill the player, unless a shield eats it. Returns true if the player
  * actually died — callers use that to decide whether to change phase.
+ *
+ * `opts.captor` is a flipper that has seized the claw. The arcade's most
+ * recognisable death: it does not blow you up where you stand, it drags you
+ * the length of the tube first. When there is a captor the explosion is
+ * DEFERRED — state.js's updateDying runs the drag and fires it at the end —
+ * so the death has a second and a half of something to look at instead of one
+ * flipper-sized puff over a silent, empty tube.
  */
-export function killPlayer(game, cause) {
+export function killPlayer(game, cause, opts = {}) {
   const p = game.player;
   if (!p.alive) return false;
   if (game.powerup?.type === 'shield') {
@@ -139,7 +155,21 @@ export function killPlayer(game, cause) {
   }
   p.alive = false;
   p.deathCause = cause;
-  game.events.push('playerDeath');
-  game.fx.push({ kind: 'boom', u: p.lane + 0.5, depth: p.depth });
+  p.captor = opts.captor?.id ?? null;
+  p.exploded = false;
+  if (p.captor !== null) {
+    game.events.push('captured');
+  } else {
+    explodePlayer(game);
+  }
   return true;
+}
+
+/** The explosion itself. Immediate for most deaths, deferred for a capture. */
+export function explodePlayer(game) {
+  const p = game.player;
+  if (p.exploded) return;
+  p.exploded = true;
+  game.events.push('playerDeath');
+  game.fx.push({ kind: 'playerBoom', u: p.lane + 0.5, depth: p.depth });
 }

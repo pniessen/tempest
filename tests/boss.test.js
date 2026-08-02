@@ -7,6 +7,8 @@ import {
   SEGMENTS, BOSS_HALF, DEPTH_NEAR, DEPTH_FAR, ESCORT_CAP,
 } from '../js/boss.js';
 import { POINTS } from '../js/score.js';
+import { killPlayer } from '../js/player.js';
+import { updateGame } from '../js/state.js';
 
 function bossGame(level = 5, seed = 3) {
   const g = mkGame(level, seed);
@@ -126,15 +128,42 @@ test('the last segment starts the death beat, and the payout follows it', () => 
     if (s.alive) hitBoss(g, segmentLane(g, s));
   }
   assert.equal(segmentsLeft(g.boss), 0);
-  assert.ok(g.boss.dying > 0, 'a beat of silence before the payout');
-  assert.equal(scoredFor(g, 'boss'), 0, 'not paid yet');
+  assert.ok(g.boss.dying > 0, 'the wreck gets a beat before it clears');
+  // Paid on the killing hit, NOT when the beat ends. Deferring it was an
+  // exploit — see the test below and hitBoss's comment.
+  assert.ok(scoredFor(g, 'boss') > 0, 'the payout lands with the killing hit');
+  assert.ok(g.bossDefeated);
   assert.ok(countEvents(g, 'bossDown') === 1);
   assert.ok(g.freeze > 0, 'the last hit gets hit-stop');
 
+  const paid = scoredFor(g, 'boss');
   runBoss(g, 2);
   assert.equal(g.boss, null);
-  assert.ok(scoredFor(g, 'boss') > 0);
+  assert.equal(scoredFor(g, 'boss'), paid, 'and only once');
   assert.equal(countEvents(g, 'bossCleared'), 1);
+});
+
+test('dying during the death beat cannot re-run the boss or pay twice', () => {
+  // The window between the last segment dying and the wreck clearing is still
+  // 'playing', with the boss's shots and escorts live. Dying in it used to pay
+  // the bounty AND rebuild a full-health Hydra, repeatable indefinitely — a
+  // net-positive loop against a persistent high-score table.
+  const g = bossGame(5, 2);
+  g.remaining = 0;
+  g.enemies.length = 0;
+  for (const s of g.boss.segments) {
+    s.hp = 1;
+    hitBoss(g, segmentLane(g, s));
+  }
+  const paid = scoredFor(g, 'boss');
+  assert.ok(paid > 0);
+
+  killPlayer(g, 'shot');
+  for (let i = 0; i < Math.round(10 / DT); i++) updateGame(g, mkInput(), DT, 1);
+
+  assert.equal(scoredFor(g, 'boss'), paid, 'paid twice');
+  assert.equal(bossAlive(g), false, 'a killed Hydra came back');
+  assert.equal(g.lives, 2, 'the death should still cost a life');
 });
 
 test('a dying boss cannot be hit again, and stops firing', () => {

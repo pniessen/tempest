@@ -256,7 +256,18 @@ export function hitBoss(game, lane) {
   game.events.push('bossSegmentDown');
 
   if (!b.segments.some(s => s.alive)) {
-    // A beat of silence before the payout, so the last hit lands.
+    // Paid HERE, on the hit that kills the last segment — not when the death
+    // animation finishes. `dying` is now purely a presentation beat.
+    //
+    // Deferring the payout to the end of the beat was an exploit: for those
+    // 0.9s the phase is still 'playing' and the boss's shots and escorts are
+    // still live, so dying in the window ran updateDying -> updateBoss ->
+    // payout, and THEN startLevel rebuilt a full-health Hydra because the
+    // level spec still said boss. Score and boss, repeatable, indefinitely.
+    // `bossDefeated` is what stops the rebuild; see state.js's startLevel.
+    game.bossDefeated = true;
+    award(game, POINTS.boss * b.tier, 'boss');
+    comboHit(game);
     b.dying = 0.9;
     game.freeze = Math.max(game.freeze, 0.18);
     game.events.push('bossDown');
@@ -265,13 +276,8 @@ export function hitBoss(game, lane) {
   return true;
 }
 
-/**
- * Pay out and clear the boss. Split from hitBoss so the death animation gets
- * its own beat; state.js checks `waveCleared` afterwards and moves on.
- */
+/** Clear the wreck once the death beat has run. Pays nothing; hitBoss did. */
 function finishBoss(game) {
-  award(game, POINTS.boss * game.boss.tier, 'boss');
-  comboHit(game);
   game.boss = null;
   game.events.push('bossCleared');
 }

@@ -26,7 +26,9 @@
 import { makeWell, VIEW_W, VIEW_H, HUD_H, wrapLane } from './geometry.js';
 import { levelSpec, levelBonus, isBossLevel } from './levels.js';
 import { mulberry32 } from './rng.js';
-import { createPlayer, placePlayer, movePlayer, updatePlayer, killPlayer, ZAP_CHARGES } from './player.js';
+import {
+  createPlayer, placePlayer, movePlayer, updatePlayer, killPlayer, explodePlayer, ZAP_CHARGES,
+} from './player.js';
 import { createCombo, updateCombo, resetCombo } from './combo.js';
 import { createSpikes, clearSpikes, spikeTip, spikesRemaining, SPIKE_MIN } from './spikes.js';
 import {
@@ -52,10 +54,16 @@ export const GAME_OVER_TIME = 3.4;
  * start pays a flat bonus, exactly as the original does — you are buying
  * difficulty, not skipping content.
  */
+/**
+ * None of these may be a boss wave. VETERAN started on 5, which IS one, so
+ * picking the middle difficulty made the Hydra your first screen with no
+ * warm-up on the controls — on `vee`, an open ribbon, the shape the boss's
+ * formation handles least gracefully. tests/state.test.js pins it.
+ */
 export const MODES = [
   { key: 'rookie', label: 'ROOKIE', level: 1, bonus: 0 },
-  { key: 'veteran', label: 'VETERAN', level: 5, bonus: 2000 },
-  { key: 'expert', label: 'EXPERT', level: 9, bonus: 6000 },
+  { key: 'veteran', label: 'VETERAN', level: 6, bonus: 2500 },
+  { key: 'expert', label: 'EXPERT', level: 11, bonus: 7000 },
 ];
 
 export function modeByKey(key) {
@@ -95,6 +103,7 @@ export function createGame(modeKey = 'rookie', seed = 1) {
     zapCharges: ZAP_CHARGES,
     zapUsedThisWave: false,
     zapFlash: 0,
+    bossDefeated: false,
 
     remaining: 0,
     spawnTimer: 0,
@@ -145,6 +154,10 @@ export function startLevel(game, level, fresh = true) {
   game.spec = levelSpec(level);
   game.well = game.spec.well;
 
+  // A boss you already killed stays killed, even though the death that sent
+  // you back here restarted the wave. Reset only on a genuinely new wave.
+  if (fresh) game.bossDefeated = false;
+
   if (fresh || game.spikes.length !== game.well.lanes) {
     game.spikes = createSpikes(game.well.lanes);
   }
@@ -155,7 +168,9 @@ export function startLevel(game, level, fresh = true) {
   clearBoss(game);
   game.powerup = null;
 
-  game.remaining = game.spec.budget;
+  // Nothing left to release on a wave whose boss is already down — you did
+  // the job, the death after it cost you a life and nothing more.
+  game.remaining = game.bossDefeated ? 0 : game.spec.budget;
   game.spawnTimer = game.spec.spawnInterval * 0.6;
   game.zapCharges = ZAP_CHARGES;
   game.zapUsedThisWave = false;
@@ -168,7 +183,7 @@ export function startLevel(game, level, fresh = true) {
 
   placePlayer(game, Math.floor(game.well.lanes / 2));
   seedSpikers(game);
-  if (game.spec.boss) game.boss = createBoss(game, level);
+  if (game.spec.boss && !game.bossDefeated) game.boss = createBoss(game, level);
 
   game.levelFlash = 1;
   setPhase(game, 'levelIn', LEVEL_IN_TIME);
@@ -290,8 +305,10 @@ function updatePlaying(game, input, dt) {
   // in your lane and a shot you fired at it on the same step resolve in the
   // order they actually happened: the shot moved first.
   if (game.player.alive) {
-    const cause = contactWithPlayer(game);
-    if (cause && killPlayer(game, cause)) beginDying(game);
+    const hit = contactWithPlayer(game);
+    if (hit && killPlayer(game, hit.cause, { captor: hit.grab ? hit.enemy : null })) {
+      beginDying(game);
+    }
   }
 
   if (!game.player.alive && game.phase === 'playing') beginDying(game);
@@ -308,25 +325,66 @@ function beginDying(game) {
   clearShots(game);
   clearCapsules(game);
   game.powerup = null;
+  // Decremented HERE rather than when the dying phase ends, so the life
+  // counter reacts on the frame you die instead of a second and a half later
+  // — for most of which the old code left the HUD claiming you were fine.
+  game.lives -= 1;
   setPhase(game, 'dying', DYING_TIME);
   // Applied after setPhase, which zeroes it. See setPhase's docstring.
   game.freeze = 0.14;
 }
+
+/** How far through the dying phase we are, 0..1. */
+function dyingProgress(game) {
+  return 1 - game.phaseTimer / DYING_TIME;
+}
+
+/** Fraction of the dying phase the capture drag occupies. */
+const DRAG_PORTION = 0.68;
 
 function updateDying(game, dt) {
   // The tube keeps moving while you burn — the wave does not politely wait.
   updateEnemies(game, dt);
   if (game.boss) updateBoss(game, dt);
   updateEnemyShots(game, dt);
+  updateCapture(game);
+
   if (game.phaseTimer > 0) return;
 
-  game.lives -= 1;
   if (game.lives > 0) {
     // Retry the same wave. `fresh: false` keeps the spikes.
     startLevel(game, game.level, false);
     return;
   }
   endRun(game);
+}
+
+/**
+ * The flipper capture: the claw is dragged the length of the tube and blows
+ * up at the bottom. The captor rides down with it, which is why it is pinned
+ * to the player here — updateEnemies has already run this step and would
+ * otherwise have carried on flipping it along the rim without you.
+ */
+function updateCapture(game) {
+  const p = game.player;
+  if (p.alive || p.captor === null) return;
+
+  const t = Math.min(1, dyingProgress(game) / DRAG_PORTION);
+  p.depth = 0.92 * t;
+
+  const captor = game.enemies.find(e => e.id === p.captor && !e.dead);
+  if (captor) {
+    captor.lane = p.lane;
+    captor.u = p.lane + 0.5;
+    captor.depth = p.depth;
+  } else {
+    // Something killed the captor mid-drag (a superzapper, a boss escort
+    // collision). Let go and detonate rather than dragging an invisible ghost.
+    p.captor = null;
+    explodePlayer(game);
+    return;
+  }
+  if (t >= 1) explodePlayer(game);
 }
 
 function endRun(game) {
@@ -347,7 +405,6 @@ function endRun(game) {
  * well full of spikes is a lane-picking puzzle rather than a coin flip.
  */
 function beginWarp(game) {
-  game.stats.waves += 1;
   clearShots(game);
   game.player.depth = 0;
   setPhase(game, 'warp', WARP_TIME);
@@ -356,6 +413,14 @@ function beginWarp(game) {
 
 function updateWarp(game, input, dt) {
   const p = game.player;
+  // updatePlaying has the same belt-and-braces line; this one did not, so a
+  // death from any source other than this phase's own spike check let the warp
+  // run to completion — level bonus paid, level advanced, player quietly
+  // revived, no life lost.
+  if (!p.alive) {
+    beginDying(game);
+    return;
+  }
   movePlayer(game, input, dt);
   updateCapsules(game, dt);
   updatePowerup(game, dt);
@@ -377,6 +442,10 @@ function updateWarp(game, input, dt) {
   }
 
   if (p.depth >= 1) {
+    // Counted on ARRIVAL, not on departure: a warp that ends on a spike is not
+    // a wave cleared, and counting it at the start also counted it twice when
+    // the retry succeeded.
+    game.stats.waves += 1;
     const cleared = game.well.lanes - spikesRemaining(game);
     award(game, levelBonus(game.level), 'levelBonus');
     if (cleared > 0) award(game, cleared * 25, 'spikeBonus');
@@ -397,7 +466,10 @@ function updateEnterScore(game, input, dt) {
     game.initials[game.initialIndex] = letters[next];
     game.events.push('menu');
   };
-  if (input.pressed('up')) cycle(1);
+  // ZAP doubles as "next letter" so the screen is finishable on touch, where
+  // there is no up/down at all — a phone player could otherwise only ever
+  // submit AAA.
+  if (input.pressed('up') || input.pressed('zap')) cycle(1);
   if (input.pressed('down')) cycle(-1);
   if (input.pressed('left') && game.initialIndex > 0) {
     game.initialIndex -= 1;

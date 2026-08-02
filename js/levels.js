@@ -66,11 +66,18 @@ export const ENTITY_COLORS = {
   flipper: '#ff2b2b',
   tanker: '#b46bff',
   spiker: '#2bff6a',
-  fuseball: '#ffffff',
+  // Pale green-white, NOT the shot's pure white. Those two were byte-identical
+  // — and of everything on screen, the fuseball is the worst one to lose,
+  // because it is the only enemy with an invulnerability window. Reading one
+  // as your own shot is exactly the mistake the fixed-hue rule exists to stop.
+  fuseball: '#a8ffd0',
   pulsar: '#25e0ff',
   spike: '#a6ff3a',
   capsule: '#ff45d8',
-  boss: '#ff8c1a',
+  // Pushed further from the player's yellow than the #ff8c1a it started at:
+  // the Hydra fills the tube, and at 92 RGB apart it read as the same hue as
+  // the claw.
+  boss: '#ff7a00',
 };
 
 /** Levels that open with a boss instead of a normal wave. */
