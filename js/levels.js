@@ -14,7 +14,7 @@ import { makeWell } from './geometry.js';
  */
 export const SHAPE_ORDER = [
   'circle', 'square', 'plus', 'flat', 'vee', 'heart', 'star', 'clover',
-  'triangle', 'hex', 'bowtie', 'peanut', 'uwell', 'steps', 'trapezoid', 'fan',
+  'triangle', 'hex', 'pentagon', 'peanut', 'uwell', 'steps', 'trapezoid', 'fan',
 ];
 
 /**

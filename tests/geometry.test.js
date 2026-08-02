@@ -6,6 +6,12 @@ import {
   SHAPE_NAMES, FAR_SCALE, WELL_CX, WELL_CY, WELL_R,
 } from '../js/geometry.js';
 
+/** Distance from the vanishing point to a lane's centre at the rim. */
+function laneRadius(well, lane) {
+  const p = laneCenter(well, lane, 0);
+  return Math.hypot(p.x - WELL_CX, p.y - WELL_CY);
+}
+
 const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
 
 test('depthScale is 1 at the rim and FAR_SCALE at the far end', () => {
@@ -72,6 +78,30 @@ test('no well has a sliver lane', () => {
     const max = Math.max(...lens);
     assert.ok(min > 15, `${name}: narrowest lane only ${min.toFixed(1)}px`);
     assert.ok(max / min < 1.5, `${name}: lane spread ${max / min}`);
+  }
+});
+
+test('every lane has room to show depth', () => {
+  // The constraint the lane-WIDTH check above cannot see, and the one that
+  // matters more. Depth is drawn along the radius from the vanishing point, so
+  // a lane whose centre sits near that point has almost nothing to draw along:
+  // an enemy coming down it never appears to move, and a player standing in it
+  // gets no warning of anything.
+  //
+  // The original `bowtie` failed this badly — its waist passed 19px from the
+  // centre, giving two lanes 16px of depth travel against the circle's 118px —
+  // while passing the width check with a comfortable 66px. It could not be
+  // reshaped without ceasing to be a bowtie and was replaced by `pentagon`.
+  // `steps` and `trapezoid` were reshaped; `heart`, at 65px, is the tightest
+  // that survives, and its notch is the reason.
+  for (const name of SHAPE_NAMES) {
+    const w = makeWell(name);
+    const radii = [];
+    for (let l = 0; l < w.lanes; l++) radii.push(laneRadius(w, l));
+    const min = Math.min(...radii);
+    const max = Math.max(...radii);
+    assert.ok(min >= 60, `${name}: innermost lane only ${min.toFixed(0)}px from the centre`);
+    assert.ok(max / min <= 3.2, `${name}: lane depth varies ${(max / min).toFixed(2)}x across the well`);
   }
 });
 
@@ -208,9 +238,17 @@ test('hard corners survive resampling as rim vertices', () => {
 });
 
 test('an open well keeps both of its ends', () => {
-  const w = makeWell('steps');
-  assert.ok(near(w.rim[0].x, WELL_CX - 1.4 * WELL_R, 1e-6));
-  assert.ok(near(w.rim[w.rim.length - 1].x, WELL_CX + 1.4 * WELL_R, 1e-6));
+  // Symmetry rather than hard-coded coordinates: every open outline here is
+  // left-right symmetric, so the two ends must mirror about the vanishing
+  // point. That stays true when a shape is reproportioned.
+  for (const name of SHAPE_NAMES) {
+    const w = makeWell(name);
+    if (w.closed) continue;
+    const first = w.rim[0];
+    const last = w.rim[w.rim.length - 1];
+    assert.ok(near(first.x - WELL_CX, -(last.x - WELL_CX), 1e-6), `${name} ends not mirrored`);
+    assert.ok(near(first.y, last.y, 1e-6), `${name} ends at different heights`);
+  }
 });
 
 test('lane allocation is exact for wells proportioned to their lane count', () => {

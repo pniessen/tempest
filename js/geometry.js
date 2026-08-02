@@ -116,6 +116,18 @@ const P = 1 / 3; // plus arm half-width — see the `plus` entry below
  *
  * Within that band the count still varies (12 to 24), and how far a flipper
  * has to travel to reach you is a real difficulty knob.
+ *
+ * There is a third constraint, and it is on the OUTLINE rather than the lane
+ * count: every lane's centre must sit at least ~60px from the vanishing
+ * point. Depth is drawn along that radius, so a lane close to the centre has
+ * almost no depth to draw along — an enemy approaching down it never appears
+ * to move, and the player standing in it has no warning of anything. It is
+ * invisible to the lane-WIDTH check, because a lane can be a comfortable
+ * 66px wide and still sit 19px from the centre. That is what the original
+ * `bowtie` did: its waist passed within 19px of the vanishing point, giving
+ * two of its sixteen lanes 16px of depth travel against the circle's 118px.
+ * A bowtie cannot be fixed — the pinch through the middle IS the shape — so
+ * it was replaced by `pentagon`.
  */
 const SHAPES = {
   circle: { closed: true, lanes: 16, outline: circleOutline(96) },
@@ -145,16 +157,9 @@ const SHAPES = {
   clover: { closed: true, lanes: 16, outline: polarOutline(a => 0.62 + 0.38 * Math.abs(Math.cos(2 * a))) },
   // Two cusps, eight lanes each.
   peanut: { closed: true, lanes: 16, outline: polarOutline(a => 0.6 + 0.4 * Math.abs(Math.cos(a))) },
-  // Proportioned so the eight edges are 2u/1u/2u/3u and mirrored — 16u in
-  // total, hence 16 lanes of exactly u. u works out at 0.4746 unit.
-  bowtie: {
-    closed: true,
-    lanes: 16,
-    outline: [
-      [-0.9916, -0.7119], [-0.2373, -0.1356], [0.2373, -0.1356], [0.9916, -0.7119],
-      [0.9916, 0.7119], [0.2373, 0.1356], [-0.2373, 0.1356], [-0.9916, 0.7119],
-    ],
-  },
+  // 5 sides x 4 lanes. The only five-fold silhouette in the set, and the one
+  // that replaced `bowtie` — see the third constraint above.
+  pentagon: { closed: true, lanes: 20, outline: circleOutline(5) },
   // 3 near-equilateral sides x 5 lanes.
   triangle: { closed: true, lanes: 15, outline: [[0, -1], [0.94, 0.62], [-0.94, 0.62]] },
   // 6 sides x 3 lanes.
@@ -181,20 +186,26 @@ const SHAPES = {
       [1.04, 0.85], [1.4077, 0.482], [1.4077, -0.038],
     ],
   },
-  // Five 2u treads and four 1u risers, u = 0.28 unit — 14u, 14 equal lanes.
+  // Five 2u treads and four 1u risers, u = 0.26 unit — 14u, 14 equal lanes.
+  // The whole staircase sits lower than it first did (top tread y 0.53, not
+  // 0.29) so even its innermost lane clears the vanishing point.
   steps: {
     closed: false,
     lanes: 14,
     outline: [
-      [-1.4, 0.85], [-0.84, 0.85], [-0.84, 0.57], [-0.28, 0.57], [-0.28, 0.29],
-      [0.28, 0.29], [0.28, 0.57], [0.84, 0.57], [0.84, 0.85], [1.4, 0.85],
+      [-1.3, 1.05], [-0.78, 1.05], [-0.78, 0.79], [-0.26, 0.79], [-0.26, 0.53],
+      [0.26, 0.53], [0.26, 0.79], [0.78, 0.79], [0.78, 1.05], [1.3, 1.05],
     ],
   },
-  // Three edges of near-identical length; 12 lanes split 4/4/4.
+  // Three edges of near-identical length; 12 lanes split 4/4/4. The top edge
+  // sits at y = 0.55 rather than the -0.12 it started at: above the vanishing
+  // point, its centre lanes were 30px from it with 26px of depth to draw in,
+  // and shots in the middle lanes travelled UP the screen while shots in the
+  // outer lanes travelled down.
   trapezoid: {
     closed: false,
     lanes: 12,
-    outline: [[-1.45, 0.8], [-0.7, -0.12], [0.7, -0.12], [1.45, 0.8]],
+    outline: [[-1.45, 0.95], [-0.55, 0.55], [0.55, 0.55], [1.45, 0.95]],
   },
   fan: { closed: false, lanes: 16, outline: circleOutline(96, Math.PI * 0.75, Math.PI * 1.5, false) },
 };
