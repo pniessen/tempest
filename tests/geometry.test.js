@@ -24,8 +24,16 @@ test('depthScale is strictly decreasing and clamps outside [0,1]', () => {
   assert.equal(depthScale(9), depthScale(1));
 });
 
-test('perspective accelerates: the last quarter of the tube more than doubles size', () => {
-  assert.ok(depthScale(0) / depthScale(0.25) > 1.8);
+test('perspective accelerates rather than running linearly', () => {
+  // Two claims, both design decisions rather than arbitrary numbers.
+  // Non-linear: the last quarter of the approach grows an enemy by half
+  // again, which is what makes something arriving at the rim feel like it is
+  // rushing you. Not TOO non-linear: at the halfway mark an enemy is still
+  // over a third of full size, so the middle of the tube stays readable
+  // instead of collapsing into a knot of specks around the vanishing point.
+  assert.ok(depthScale(0) / depthScale(0.25) > 1.5, 'perspective too flat');
+  assert.ok(depthScale(0.25) / depthScale(0.5) > 1.4);
+  assert.ok(depthScale(0.5) > 0.33, `midpoint size ${depthScale(0.5)} too small to read`);
 });
 
 test('every named shape builds a well with the right rim vertex count', () => {
@@ -84,14 +92,16 @@ test('resample of an open polyline yields count+1 points ending at the far end',
 test('closed wells wrap lanes, open wells clamp them', () => {
   const closed = makeWell('circle');
   const open = makeWell('flat');
-  assert.equal(wrapLane(closed, 16), 0);
-  assert.equal(wrapLane(closed, -1), 15);
+  const cn = closed.lanes;
+  const on = open.lanes;
+  assert.equal(wrapLane(closed, cn), 0);
+  assert.equal(wrapLane(closed, -1), cn - 1);
   assert.equal(wrapLane(open, -4), 0);
-  assert.equal(wrapLane(open, 99), 15);
-  assert.ok(near(wrapLanePos(closed, 16.25), 0.25));
-  assert.ok(near(wrapLanePos(closed, -0.5), 15.5));
+  assert.equal(wrapLane(open, 99), on - 1);
+  assert.ok(near(wrapLanePos(closed, cn + 0.25), 0.25));
+  assert.ok(near(wrapLanePos(closed, -0.5), cn - 0.5));
   assert.equal(wrapLanePos(open, -2), 0);
-  assert.equal(wrapLanePos(open, 40), 15);
+  assert.equal(wrapLanePos(open, 40), on - 1);
 });
 
 test('laneDelta takes the short way round a closed well', () => {

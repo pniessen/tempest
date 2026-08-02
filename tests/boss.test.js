@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkGame, mkInput, DT, scoredFor, countEvents } from './helpers.js';
 import {
   createBoss, updateBoss, hitBoss, bossOccupies, bossAlive, segmentsLeft,
-  segmentU, segmentLane, clearBoss,
+  segmentU, segmentLane, clearBoss, respaceSegments,
   SEGMENTS, BOSS_HALF, DEPTH_NEAR, DEPTH_FAR, ESCORT_CAP,
 } from '../js/boss.js';
 import { POINTS } from '../js/score.js';
@@ -176,4 +176,59 @@ test('updateBoss and clearBoss are safe with no boss present', () => {
   assert.doesNotThrow(() => updateBoss(g, DT));
   assert.doesNotThrow(() => clearBoss(g));
   assert.equal(bossAlive(g), false);
+});
+
+test('from any lane, a live segment is always reachable — at every stage of attrition', () => {
+  // The precise invariant respaceSegments() exists to hold. Checked
+  // exhaustively rather than by playing: for each boss well, kill segments off
+  // one at a time and, after each death, sweep the formation through its whole
+  // travel and confirm every lane sees a live segment at some point.
+  //
+  // The aggregate "the formation covers every lane" check is NOT this
+  // property, and passing it while failing this one is exactly what happened:
+  // a full bar covers every lane between its ends, but shoot out the middle
+  // and the survivors' windows can share no lane with where the player stands.
+  for (const level of [5, 10, 15, 20]) {
+    const g = bossGame(level, 5);
+    const n = g.well.lanes;
+
+    while (segmentsLeft(g.boss) > 0) {
+      const seen = new Set();
+      const b = g.boss;
+      const u0 = b.u0;
+      // Walk the whole travel rather than relying on the clock: a closed ring
+      // wraps, an open bar runs 0..maxU0.
+      const steps = 400;
+      for (let i = 0; i <= steps; i++) {
+        b.u0 = g.well.closed ? (i / steps) * n : (i / steps) * b.maxU0;
+        for (const s of b.segments) if (s.alive) seen.add(segmentLane(g, s));
+      }
+      b.u0 = u0;
+
+      assert.equal(
+        seen.size, n,
+        `level ${level} (${g.spec.shape}, ${g.well.closed ? 'closed' : 'open'}) with ` +
+        `${segmentsLeft(b)} segments left: only ${seen.size} of ${n} lanes reachable`,
+      );
+
+      const victim = b.segments.find(s => s.alive);
+      hitBoss(g, segmentLane(g, victim));
+      if (victim.alive) { victim.hp = 1; hitBoss(g, segmentLane(g, victim)); }
+    }
+  }
+});
+
+test('closing ranks keeps the formation evenly spaced', () => {
+  const g = bossGame(5, 5);
+  for (let kill = 0; kill < 5; kill++) {
+    const victim = g.boss.segments.find(s => s.alive);
+    victim.hp = 1;
+    hitBoss(g, segmentLane(g, victim));
+    const live = g.boss.segments.filter(s => s.alive);
+    if (live.length < 2) break;
+    const gaps = [];
+    for (let i = 1; i < live.length; i++) gaps.push(live[i].offset - live[i - 1].offset);
+    const spread = Math.max(...gaps) - Math.min(...gaps);
+    assert.ok(spread < 1e-9, `uneven gaps after ${kill + 1} kills: ${gaps}`);
+  }
 });

@@ -21,11 +21,6 @@ export function randInt(rng, n) {
   return Math.floor(rng() * n) % Math.max(1, n);
 }
 
-/** Uniform float in [lo, hi). */
-export function randRange(rng, lo, hi) {
-  return lo + rng() * (hi - lo);
-}
-
 /**
  * Weighted pick from `[{weight, ...}]`. Returns the entry, or null for an
  * empty/zero-weight table. Deterministic for a given rng stream.

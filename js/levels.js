@@ -5,7 +5,7 @@
 // reproducible from `(level, seed)` and the difficulty curve can be inspected
 // as data instead of being scattered through the spawn code.
 
-import { SHAPE_NAMES, makeWell } from './geometry.js';
+import { makeWell } from './geometry.js';
 
 /**
  * Shape order. The arcade cycles its sixteen wells in a fixed order and the
@@ -20,21 +20,45 @@ export const SHAPE_ORDER = [
 /**
  * Well colours, cycled independently of the shape (a 7-long list against a
  * 16-long shape list) so the shape/colour pairing keeps changing for 112
- * levels before it repeats. Every value is a saturated phosphor primary —
- * this is a vector display, and the CRT's electron gun is the only light
- * source in the picture.
+ * levels before it repeats. Every value is a saturated phosphor hue — this is
+ * a vector display, and the CRT's electron gun is the only light source in
+ * the picture.
+ *
+ * The palette lives in the blue-through-teal band because that is the part of
+ * the wheel the ENTITY palette below does not use. That is a hard constraint,
+ * not a preference: an enemy has to read against the tube it is standing in
+ * on every level, and there is no point in a warm well if it means a flipper
+ * disappears into it every seventh wave. tests/presentation.test.js measures
+ * the separation rather than trusting the eye — a first pass at this list had
+ * a cyan identical to the pulsar's and a rose within a few points of the
+ * enemy-shot red.
  */
 export const WELL_COLORS = [
   '#3a6bff', // blue
-  '#ff2b2b', // red
-  '#ffd400', // amber
-  '#25e0ff', // cyan
-  '#2bff6a', // green
-  '#ff45d8', // magenta
-  '#ff8c1a', // orange
+  '#00a3b8', // deep teal
+  '#6f5cff', // indigo
+  '#1f9bd6', // steel
+  '#00c2a8', // aqua
+  '#5f8fff', // periwinkle
+  '#0d7fb0', // slate blue
 ];
 
-/** Fixed entity colours. Reading an enemy's threat off its hue is muscle memory. */
+/**
+ * Boss waves override the cycle. Two reasons, and the second is the real one:
+ * the Hydra is amber, and on any level where the cycle happened to land on a
+ * warm hue the boss would be the same colour as the tube it is sitting in.
+ * Pinning boss wells to a deep indigo guarantees the contrast — and tells the
+ * player what they are walking into before the ring has even appeared.
+ */
+export const BOSS_WELL_COLOR = '#4632c8';
+
+/**
+ * Fixed entity colours. Reading an enemy's threat off its hue is muscle
+ * memory, so these never change — and the well palette above is chosen to
+ * stay clear of them rather than the other way round. render.js also draws
+ * the well dimmer than anything in it: the tube is scenery, the things in it
+ * are not.
+ */
 export const ENTITY_COLORS = {
   player: '#ffe23a',
   shot: '#ffffff',
@@ -44,7 +68,7 @@ export const ENTITY_COLORS = {
   spiker: '#2bff6a',
   fuseball: '#ffffff',
   pulsar: '#25e0ff',
-  spike: '#c8ff3a',
+  spike: '#a6ff3a',
   capsule: '#ff45d8',
   boss: '#ff8c1a',
 };
@@ -105,7 +129,7 @@ export function levelSpec(level) {
     shape,
     well,
     boss,
-    color: WELL_COLORS[(lv - 1) % WELL_COLORS.length],
+    color: boss ? BOSS_WELL_COLOR : WELL_COLORS[(lv - 1) % WELL_COLORS.length],
 
     // How many enemies the wave releases before it is spent. A boss level
     // releases a trickle of escorts instead of a full wave — the boss is the
@@ -127,19 +151,7 @@ export function levelSpec(level) {
   };
 }
 
-/**
- * Endless mode keeps the same table but re-enters it at an offset once the
- * shape list has been walked, so a 40-minute run keeps changing silhouette
- * instead of settling on whichever well the modulo happened to land on.
- * Difficulty keeps climbing through `levelSpec`'s ramps, which are clamped.
- */
-export function endlessLevel(waveIndex) {
-  return waveIndex + 1;
-}
-
 /** Level-clear bonus, before the combo multiplier. */
 export function levelBonus(level) {
   return 250 + Math.max(1, Math.floor(level)) * 100;
 }
-
-export { SHAPE_NAMES };

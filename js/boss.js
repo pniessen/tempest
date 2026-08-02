@@ -83,6 +83,36 @@ export function segmentsLeft(boss) {
 }
 
 /**
+ * Close ranks: re-space the surviving segments evenly and re-derive the
+ * formation's span and travel. Called every time a segment dies.
+ *
+ * This is a reachability fix, not a flourish. On an OPEN well the bar slides
+ * between 0 and `maxU0`, so an individual segment only ever visits the lanes
+ * in [offset, offset + maxU0] — a window, not the whole ribbon. A full
+ * formation covers every lane between them, but shoot out the middle and the
+ * survivors are three segments whose windows share no lane with wherever the
+ * player happens to be standing: the fight stalls with the boss alive and the
+ * player's shots passing through empty tube forever.
+ *
+ * Re-packing live segments onto contiguous offsets 0..n-1 makes the span
+ * shrink as the formation thins, and the travel grow to match. That restores
+ * the invariant permanently: from ANY lane, at least one live segment is
+ * reachable, at every stage of attrition. tests/boss.test.js checks exactly
+ * that, exhaustively.
+ */
+export function respaceSegments(game) {
+  const b = game.boss;
+  const well = game.well;
+  const live = b.segments.filter(s => s.alive);
+  if (!live.length) return;
+  const spacing = well.closed ? well.lanes / live.length : 1;
+  live.forEach((s, i) => { s.offset = i * spacing; });
+  b.span = (live.length - 1) * spacing;
+  b.maxU0 = Math.max(0, well.lanes - 1 - b.span);
+  if (!well.closed) b.u0 = Math.min(Math.max(0, b.u0), b.maxU0);
+}
+
+/**
  * Vertex-space position of a segment right now. Open wells are NOT wrapped
  * or clamped here — the bounce in updateBoss keeps `u0` inside the ribbon, so
  * every segment is already in range and clamping would only hide a bug.
@@ -219,6 +249,7 @@ export function hitBoss(game, lane) {
   }
 
   seg.alive = false;
+  respaceSegments(game);
   award(game, POINTS.bossSegment, 'bossSegment');
   comboHit(game);
   game.fx.push({ kind: 'boom', u: segmentU(game, seg), depth: b.depth });

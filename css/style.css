@@ -1,0 +1,185 @@
+:root {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+#viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+}
+
+/* The canvas is letterboxed and centred; its CSS size and its backing-store
+   size are both set by main.js on boot and on resize. NO image-rendering
+   override here — this is a vector game and the lines are rasterised at
+   device resolution, so they want the browser's normal smoothing, not the
+   pixelated() a sprite-based game would ask for. */
+#screen {
+  display: block;
+  background: #000;
+}
+
+/* Touch controls: hidden until input.js sees a touchstart and adds .touch to
+   <body>, so a desktop player never gets thumb buttons over the tube. */
+#touch-ui {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+}
+
+body.touch #touch-ui {
+  display: block;
+}
+
+/* Spin zone: the bottom-left corner. Its own left half spins one way, its
+   right half the other; the split is read from touch.clientX in JS, this
+   element only defines the hit region.
+
+   Anchored to the corner rather than run full-height: the canvas is
+   letterboxed to 4:3, so on a 812x375 phone it occupies x 156-656 and a
+   full-height 52% zone puts the player's thumb over the left third of the
+   tube for the whole game. Bottom-left is where the thumb already is. */
+#zone-spin {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 44%;
+  height: 62%;
+  pointer-events: auto;
+}
+
+/* A hairline down the middle of the spin zone so the split is discoverable
+   rather than something you have to be told about. */
+#zone-spin::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 22%;
+  height: 56%;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* Both buttons sit inside the safe-area insets so a notch or home indicator
+   never eats them, and 76px is a comfortable thumb target.
+
+   STACKED, not side by side. Two 76px buttons in a row need 164px of width;
+   on the narrowest supported landscape viewport (812x375, zero insets) the
+   letterboxed canvas runs x 156-656, leaving only 156px of clear space to the
+   right of it — so a row puts the left button over the edge of the tube.
+   Stacked, they need one 96px column and both clear the canvas entirely.
+   Measured in-browser at 812x375: spin 0-357 (bottom 232-375),
+   fire 716-792 y 277-353, zap 716-792 y 189-265. */
+#btn-fire,
+#btn-zap {
+  position: absolute;
+  right: calc(20px + env(safe-area-inset-right, 0px));
+  width: 76px;
+  height: 76px;
+  border-radius: 50%;
+  border: 2px solid rgba(37, 224, 255, 0.65);
+  background: rgba(37, 224, 255, 0.12);
+  color: #eaf6ff;
+  font: bold 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 2px;
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+#btn-fire {
+  bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+}
+
+#btn-zap {
+  bottom: calc(110px + env(safe-area-inset-bottom, 0px));
+  border-color: rgba(255, 226, 58, 0.65);
+  background: rgba(255, 226, 58, 0.12);
+  color: #fff6cf;
+}
+
+#btn-fire:active,
+#btn-zap:active {
+  background: rgba(255, 255, 255, 0.34);
+}
+
+/* Portrait prompt. The design space is 480x360 (4:3), which letterboxes on a
+   portrait phone into a strip too short to read the tube in, with nowhere to
+   put the thumb controls. Driven purely by the media query — no JS, and no
+   dependence on body.touch, since a viewport this narrow in portrait is a
+   phone either way. */
+#rotate-prompt {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: #000;
+  color: #25e0ff;
+  font: bold 16px ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 3px;
+  text-align: center;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 6px;
+  padding: 24px;
+}
+
+#rotate-prompt p {
+  margin: 0;
+}
+
+#rotate-prompt .sub {
+  color: #ff45d8;
+  font-size: 11px;
+  letter-spacing: 2px;
+}
+
+#rotate-prompt .rotate-icon {
+  width: 46px;
+  height: 74px;
+  margin-bottom: 20px;
+  border: 3px solid #25e0ff;
+  border-radius: 8px;
+  animation: rotate-hint 2.2s ease-in-out infinite;
+}
+
+@keyframes rotate-hint {
+  0%, 35% { transform: rotate(0deg); }
+  65%, 100% { transform: rotate(-90deg); }
+}
+
+@media (orientation: portrait) and (max-width: 860px) {
+  #rotate-prompt {
+    display: flex;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #rotate-prompt .rotate-icon {
+    animation: none;
+    transform: rotate(-90deg);
+  }
+}

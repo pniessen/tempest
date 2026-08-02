@@ -32,11 +32,17 @@ export const WELL_R = 140;
  * The far end of the tube is drawn at FAR_SCALE of rim size rather than
  * collapsing to a point — real Tempest's tube bottoms out in a small
  * visible copy of the shape, and enemies need somewhere to *be* at depth 1.
- * DEPTH_K bends the depth->size curve so the last quarter of the approach
- * doubles an enemy's size: that acceleration is the whole feel of the game.
+ *
+ * DEPTH_K bends the depth->size curve so an enemy accelerates visually as it
+ * closes, which is the whole feel of the game. Both numbers were set by
+ * looking at the picture: at K=2.6 an enemy is down to 30% size by the
+ * halfway mark and the middle third of every approach is an illegible knot of
+ * specks around the vanishing point. At 1.5 it is 39% at the halfway mark and
+ * still grows 2.6x over the second half — the rush is intact, the tube is
+ * readable.
  */
-export const FAR_SCALE = 0.11;
-export const DEPTH_K = 2.6;
+export const FAR_SCALE = 0.14;
+export const DEPTH_K = 1.5;
 
 export function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
@@ -95,24 +101,35 @@ const P = 1 / 3; // plus arm half-width — see the `plus` entry below
  * ships sixteen distinct well shapes and cycles them, so the shape you are
  * looking at tells you where you are in the loop.
  *
- * `lanes` varies on purpose, and not only for variety: for a hard-cornered
- * outline the lane count is chosen so the corners land exactly on lane
- * boundaries. resample() preserves corners either way, but when the count
- * divides the corner structure every lane also comes out the same width —
- * see each entry's arithmetic. A 12- and a 15-lane well among the 16s also
- * changes how far a flipper has to travel to reach you, which is the real
- * difficulty knob.
+ * `lanes` varies per well, under two constraints that between them fix every
+ * count here:
+ *
+ *  1. For a hard-cornered outline the count must divide the corner structure,
+ *     so corners land on lane boundaries and every lane comes out exactly the
+ *     same width. resample() preserves the corners either way; this is what
+ *     also makes the lanes equal. See each entry's arithmetic.
+ *  2. The resulting lane must land in roughly a 35-70px band at the rim.
+ *     That is not fussiness — a lane is how wide the player's claw is, and
+ *     everything in the tube is drawn to lane width. `plus` at 12 lanes and
+ *     `hex` at 12 are both legal under (1) and give 93px and 70px lanes; the
+ *     claw becomes a smear twice the size of the one on any other well.
+ *
+ * Within that band the count still varies (12 to 24), and how far a flipper
+ * has to travel to reach you is a real difficulty knob.
  */
 const SHAPES = {
   circle: { closed: true, lanes: 16, outline: circleOutline(96) },
-  // 4 sides x 4 lanes.
-  square: { closed: true, lanes: 16, outline: [[-1, -1], [1, -1], [1, 1], [-1, 1]] },
+  // 4 sides x 5 lanes.
+  square: { closed: true, lanes: 20, outline: [[-1, -1], [1, -1], [1, 1], [-1, 1]] },
   // Arm half-width 1/3 makes all twelve edges exactly 2/3 long (an arm's
-  // short edge is 2*(1/3), its long edge 1 - 1/3), so twelve lanes map one
-  // to one onto them. Wide lanes, few of them: nowhere to hide.
+  // short edge is 2*(1/3), its long edge 1 - 1/3), so 24 lanes map two to
+  // each. Twelve would map one to one and is the obvious choice, but it gives
+  // 93px lanes — see the note on the SHAPES table. This is the long way
+  // round: more lanes than any other well, and the claw takes real time to
+  // cross it.
   plus: {
     closed: true,
-    lanes: 12,
+    lanes: 24,
     outline: [
       [-P, -1], [P, -1], [P, -P], [1, -P],
       [1, P], [P, P], [P, 1], [-P, 1],
@@ -140,8 +157,8 @@ const SHAPES = {
   },
   // 3 near-equilateral sides x 5 lanes.
   triangle: { closed: true, lanes: 15, outline: [[0, -1], [0.94, 0.62], [-0.94, 0.62]] },
-  // 6 sides x 2 lanes.
-  hex: { closed: true, lanes: 12, outline: circleOutline(6) },
+  // 6 sides x 3 lanes.
+  hex: { closed: true, lanes: 18, outline: circleOutline(6) },
 
   // Open wells. These are ribbons, not tubes: the player cannot wrap past
   // either end, and neither can anything else. Their outlines sit low in
@@ -152,9 +169,9 @@ const SHAPES = {
   // spends its lanes on one pass instead of a full circuit. At unit width a
   // 16-lane flat well gives 17px lanes; stretched to the screen edges it
   // gives 26px, which is what the closed wells feel like.
-  flat: { closed: false, lanes: 16, outline: [[-1.5, 0.72], [1.5, 0.72]] },
-  // 2 equal arms x 8 lanes.
-  vee: { closed: false, lanes: 16, outline: [[-1.4, 0.02], [0, 0.95], [1.4, 0.02]] },
+  flat: { closed: false, lanes: 12, outline: [[-1.5, 0.72], [1.5, 0.72]] },
+  // 2 equal arms x 6 lanes.
+  vee: { closed: false, lanes: 12, outline: [[-1.4, 0.02], [0, 0.95], [1.4, 0.02]] },
   // Edges 2u/2u/8u/2u/2u where u = 0.26 unit — 16u, hence 16 equal lanes.
   uwell: {
     closed: false,
@@ -173,10 +190,10 @@ const SHAPES = {
       [0.28, 0.29], [0.28, 0.57], [0.84, 0.57], [0.84, 0.85], [1.4, 0.85],
     ],
   },
-  // Three edges of near-identical length; 16 lanes split 5/6/5.
+  // Three edges of near-identical length; 12 lanes split 4/4/4.
   trapezoid: {
     closed: false,
-    lanes: 16,
+    lanes: 12,
     outline: [[-1.45, 0.8], [-0.7, -0.12], [0.7, -0.12], [1.45, 0.8]],
   },
   fan: { closed: false, lanes: 16, outline: circleOutline(96, Math.PI * 0.75, Math.PI * 1.5, false) },
