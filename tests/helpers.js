@@ -34,7 +34,7 @@ export function mkGame(level = 1, seed = 1) {
   g.remaining = 0;
   g.spawnTimer = Infinity;
   setPhase(g, 'playing');
-  return g;
+  return drained(g);
 }
 
 /** Like mkGame, but leaves the wave's budget and seeded spikers intact. */
@@ -42,7 +42,19 @@ export function mkWave(level = 1, seed = 1) {
   const g = createGame('rookie', seed);
   startLevel(g, level, true);
   setPhase(g, 'playing');
-  return g;
+  return drained(g);
+}
+
+/**
+ * Empty both signal channels. Setting up a level legitimately pushes
+ * 'levelStart' and a 'spawn' per seeded spiker, and a test that counts cues
+ * should be counting its own, not the fixture's.
+ */
+function drained(game) {
+  game.events.length = 0;
+  game.fx.length = 0;
+  game.scoreEvents.length = 0;
+  return game;
 }
 
 export function step(game, frames = 1, input = mkInput()) {
@@ -71,4 +83,23 @@ export function scoredFor(game, tag) {
 
 export function countEvents(game, name) {
   return game.events.filter(e => e === name).length;
+}
+
+/**
+ * Step until `pred` holds. Returns the elapsed seconds, or Infinity if it
+ * never did.
+ *
+ * Prefer this over a fixed frame count whenever a phase timer is involved.
+ * Hit-stop (`game.freeze`) suspends the phase timer along with everything
+ * else, so "DYING_TIME / DT + 2 steps" is short by however long the freeze
+ * ran — and a test written that way fails for a reason that has nothing to do
+ * with what it is checking.
+ */
+export function stepUntil(game, pred, seconds = 10, inputFor = () => mkInput()) {
+  const max = Math.round(seconds / DT);
+  for (let i = 0; i < max; i++) {
+    if (pred(game)) return i * DT;
+    updateGame(game, inputFor(game), DT, 1);
+  }
+  return pred(game) ? max * DT : Infinity;
 }
