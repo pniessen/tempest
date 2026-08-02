@@ -1,0 +1,179 @@
+# Tempest Retro-Mod — Build Log & Session Handoff
+
+**Written 2026-08-02.** The durable record of how this was built, its
+architecture invariants, and its testing conventions. Read this before making
+changes.
+
+## What this is
+
+A retro-mod remake of **Tempest** (Atari, 1981) in vanilla JavaScript — a
+faithful core loop plus a mod layer (chain multiplier, capsule power-ups, a
+stage boss, particles, hit-stop). Zero dependencies, zero build step, no binary
+assets: every shape is a polyline in code, all audio is WebAudio synthesis, and
+the font is strokes.
+
+- **Repo:** https://github.com/pniessen/tempest
+- **Sibling project:** https://github.com/pniessen/lunar-rover — a Moon Patrol
+  remake sharing this project's conventions (pure/presentation split, two
+  signal channels, entropy boundary, `node --test`). It is a **pixel-art**
+  game; this one is **vector**, and several deliberate divergences follow from
+  that. Do not copy its canvas scaling or its `image-rendering: pixelated`.
+
+## Architecture invariants (do not break these)
+
+- **Pure/presentation split.** `geometry.js`, `levels.js`, `state.js`,
+  `player.js`, `enemies.js`, `shots.js`, `spikes.js`, `boss.js`, `combo.js`,
+  `score.js`, `powerups.js`, `particles.js`, `rng.js` are DOM/canvas/audio-free
+  and Node-testable. Presentation: `main.js`, `input.js`, `render.js`,
+  `hud.js`, `audio.js`, plus `index.html`/`css`.
+- **Geometry is the single source of truth.** `geometry.js` is the only module
+  that knows what a well looks like. The simulation and `render.js` call the
+  same `tubePoint`/`laneCenter`/`depthScale`, so the picture and the collision
+  maths cannot drift apart. Never compute a position for drawing that the sim
+  does not also use.
+- **Two one-way signal channels.** `game.events` = strings for **audio**,
+  cleared once per rendered frame in `main.js`. `game.fx` = positioned
+  `{kind, u, depth}` records for **visuals**, consumed and cleared by the
+  renderer. Never merge them; never clear them anywhere else. `fx` carries TUBE
+  coordinates, not screen pixels — the well changes shape every level.
+- **Entropy boundary.** `Date.now`/`Math.random` live only in presentation
+  (`main.js` passes a seed in; `audio.js` fills noise buffers; the particle
+  pool has its own seeded mulberry32). Pure modules use `game.runRng` /
+  `game.waveRng` only. `tests/state.test.js` enforces this by making both throw
+  for the length of a 4000-step run.
+- **Scoring choke point.** All points flow through `award(game, base, tag)` in
+  `score.js`; the combo multiplier is applied there and nowhere else. Tags in
+  `NO_COMBO` (`levelBonus`, `spikeBonus`) are exempt. No side-channel
+  `game.score +=`.
+- **Combo has no inference.** Kill sites call `comboHit()` directly, exactly
+  once. The sibling project inferred combo actions by scanning the event log
+  with cursors and shipped two bugs doing it; there is deliberately nothing to
+  keep in sync here.
+- **`setPhase()` zeroes `game.freeze`.** Hit-stop that must survive a
+  transition is applied *after* the setPhase call. Same trap as the sibling
+  project's.
+- **Spikes survive death.** `startLevel(game, level, fresh)` — `fresh: false`
+  on a retry keeps them. They are the standing consequence of every spiker you
+  failed to kill, and wiping them on death would make dying a way to tidy up.
+
+## Reachability: the invariant that matters
+
+**Every enemy must be killable from the player's gun along the path it actually
+flies.** Not "killable by a shot hand-placed inside its hitbox" — that proves
+nothing about whether a shot can ever get there. The sibling project shipped a
+boss that was mathematically unhittable with a full green suite saying
+otherwise.
+
+`tests/reachability.test.js` drives an autopilot through the real input
+surface: walk to the target's lane, hold fire, assert it dies. It found two
+distinct unwinnable-boss bugs during this build, and both were invisible to
+unit tests:
+
+1. **Clamped formation.** The Hydra was a rotating ring, which only makes sense
+   on a closed well. Level 5 is `vee` — an open ribbon — and `wrapLanePos`
+   *clamps* rather than wraps there, so three segments piled into the last lane
+   where a player standing anywhere else could never reach them. Fixed by
+   giving open wells a sliding bar that bounces off both ends.
+2. **Windowed coverage.** With the bar fixed, each *individual* segment still
+   only visited the lanes in `[offset, offset + maxU0]`. A full formation
+   covers every lane between its ends, but shoot out the middle and the
+   survivors' windows share no lane with wherever the player is standing — the
+   fight stalls with the boss alive. Fixed by `respaceSegments()`: live
+   segments re-pack onto contiguous offsets on every death, so the span shrinks
+   and the travel grows to match.
+
+The aggregate check ("the formation covers every lane") passes while (2) fails.
+`tests/boss.test.js` now checks the precise property exhaustively: at every
+stage of attrition, on every boss well, from any lane, at least one live
+segment is reachable.
+
+The Hydra also **never reaches the rim** and so can never touch the player. It
+kills only through its shots and its escorts, both of which you can dodge.
+
+## Divergences from the sibling project (all deliberate)
+
+- **The canvas is not a fixed low-res buffer.** Vectors have no native
+  resolution, so the backing store tracks the displayed size at device pixel
+  ratio (capped at 2) and a transform maps the 480x360 design space onto it.
+  No `image-rendering: pixelated`; lines want normal smoothing.
+- **Nothing is filled.** Quadrascan was an X-Y monitor — the beam is steered
+  point to point, and a filled shape is not a thing it can draw. `beam()`
+  strokes each path three times (wide/faint, mid, bright core) in `lighter`
+  blend. `ctx.stroke()` does not consume the path, so that is one path build
+  and three rasterisations.
+- **Phosphor persistence** comes from an incomplete clear
+  (`rgba(0,0,0,0.42)`), which is both authentic to a long-persistence tube and
+  the cheapest motion blur ever invented. Hard clear when the CRT toggle is
+  off.
+
+## Tuning decisions made by looking at the picture
+
+Screenshots were taken through a headless browser at each step. Three things
+were wrong on the first render and are worth not re-breaking:
+
+- **Perspective was over-compressed.** `DEPTH_K` at 2.6 put an enemy at 30% of
+  full size by the halfway mark, and the middle third of every approach was an
+  illegible knot of specks around the vanishing point. Now 1.5 / `FAR_SCALE`
+  0.14: 39% at the halfway mark, still 2.6x growth over the second half.
+- **Lane widths ranged 26px to 93px** across the wells, because lane counts had
+  been picked purely to divide each outline's corner structure. They now also
+  have to land in a 35-70px band — see the note on the `SHAPES` table. `plus`
+  went 12 -> 24, `hex` 12 -> 18, `square` 16 -> 20, `flat`/`vee`/`trapezoid`
+  16 -> 12.
+- **Silhouettes were sheared.** A drawing frame's outward axis was the radial
+  direction from the vanishing point; on any well with corners that is not
+  perpendicular to the lane, and the claw came out as a parallelogram with one
+  leg poking past the plus well's arm. It is now the lane's own outward normal
+  — simpler, and it removed a sampled depth derivative and its far-end special
+  case.
+
+**Colour is not a matter of taste here.** Entity colours are fixed (reading an
+enemy's threat off its hue is muscle memory), and the well palette is chosen
+*around* them, confined to the blue-teal band the entity colours leave free.
+`tests/presentation.test.js` measures the RGB separation rather than trusting
+the eye — the first pass had a well cyan identical to the pulsar's and a rose
+within a few points of the enemy-shot red. Boss waves override the cycle with a
+fixed indigo, both to guarantee contrast with the amber Hydra and to flag the
+wave before the ring appears.
+
+## Testing conventions
+
+- Run with `node --test tests/*.test.js`. **222 tests, all green.**
+- `tests/helpers.js` is shared scaffolding and deliberately not named
+  `*.test.js`. `mkGame()` gives a level parked in `playing` with the tube
+  emptied and both signal channels drained, so a test counting cues counts its
+  own and not the fixture's.
+- **Use `stepUntil`, not a fixed frame count, whenever a phase timer is
+  involved.** Hit-stop suspends the phase timer along with everything else, so
+  `DYING_TIME / DT + 2` steps is short by however long the freeze ran — and a
+  test written that way fails for a reason unrelated to what it checks. Four
+  tests were written that way first.
+- Presentation modules touch the DOM only *inside* functions, so `render.js`,
+  `hud.js` and `audio.js` all import cleanly under `node --test`. That is
+  enough to check the thing most worth checking about a presentation layer:
+  that its lookup tables cover what the simulation actually emits. A missing
+  `FX_TABLE` entry is a silent no-op, not a crash — which is how an explosion
+  stops exploding without anyone noticing. Those tests play real waves and
+  collect what lands on the channels rather than enumerating by hand.
+- `audio.js`'s handler map is null-prototype on purpose: an event named
+  `constructor` or `toString` would otherwise find a function on
+  `Object.prototype` and call it with the wrong arguments.
+
+## Key constants
+
+480x360 design space, `HUD_H` 34, `WELL_CY` 180, `WELL_R` 140, `DT` 1/60,
+`FAR_SCALE` 0.14, `DEPTH_K` 1.5, `SHOT_SPEED` 1.9 depth/s, `ENEMY_SHOT_SPEED`
+0.82, `LANE_SPEED` 9.5 lanes/s, `HIT_DEPTH` 0.055, `MAX_SPIKE` 0.86,
+`ZAP_CHARGES` 2/wave, `SEGMENTS` 8, boss depth band 0.42-0.8, boss every 5
+waves, extra life every 25,000, combo window 2.4s to a x8 cap.
+
+## Open threads
+
+- **Depth sorting.** Entities are drawn in array order, not back to front.
+  Additive blending hides it — everything glows through everything — but a
+  future opaque element would need sorting.
+- **No music, by design.** The audio bed is a pulsing drone whose rate and
+  pitch track the nearest enemy's depth. The arcade has no melody either; if
+  one is ever wanted it belongs in `updateBed`, not in a new module.
+- The `slow` power-up scales enemies and enemy shots but not the boss's spin.
+  Arguably it should.
