@@ -16,14 +16,16 @@
 // the whole point of a vector game.
 
 import {
-  VIEW_W, VIEW_H, tubePoint, laneCenter, depthScale, wrapLanePos, laneOfU,
+  VIEW_W, VIEW_H, tubePointAt, depthScale, wrapLanePos, laneOfU,
+  warpCulled, WELL_CX, WELL_CY, WELL_R, WARP_K,
 } from './geometry.js';
 import { ENTITY_COLORS } from './levels.js';
 import { isPulsing, pulseCharge } from './enemies.js';
 import { segmentU, BOSS_HALF, SEGMENTS } from './boss.js';
 import { spikeTip, SPIKE_MIN } from './spikes.js';
 import { createParticles, emit, updateParticles, fade } from './particles.js';
-import { levelInProgress, MODES, INITIALS_LEN } from './state.js';
+import { mulberry32 } from './rng.js';
+import { levelInProgress, cameraDepth, CAM_BACK, MODES, INITIALS_LEN } from './state.js';
 import {
   pathText, textWidth, drawHUD, formatScore, POWERUP_LETTER, CLAW_PATH,
 } from './hud.js';
@@ -66,6 +68,7 @@ export function createRenderer(canvas) {
     canvas,
     ctx: canvas.getContext('2d', { alpha: false }),
     particles: createParticles(0x7e3f051),
+    stars: createStars(),
     shake: 0,
     crt: loadCrt(),
     time: 0,
@@ -160,9 +163,9 @@ const AY_SLOPE = 0.5;
  * difference against.
  */
 function frameAt(well, u, depth, half = 0.5) {
-  const p = tubePoint(well, u, depth);
-  const l = tubePoint(well, u - half, depth);
-  const r = tubePoint(well, u + half, depth);
+  const p = TP(well, u, depth);
+  const l = TP(well, u - half, depth);
+  const r = TP(well, u + half, depth);
   const ax = { x: (r.x - l.x) / 2, y: (r.y - l.y) / 2 };
   const width = Math.hypot(ax.x, ax.y) || 1;
 
@@ -260,6 +263,98 @@ const CAPSULE_SHAPE = (() => {
   return [poly];
 })();
 
+// --- the starfield ----------------------------------------------------------
+
+/**
+ * Eight planes of stars flying at the camera, and most of the reason the
+ * arcade's transition reads as travel rather than as a zoom. The tube alone
+ * is a shape getting bigger; the stars are the only thing in the picture that
+ * says you are moving THROUGH somewhere.
+ *
+ * Faithful to the original in the two details that matter:
+ *  - It lights up mid-DROP, not at the punch-through — the original starts it
+ *    once the claw passes depth 0.286, so the stars appear while you are still
+ *    inside the well you are leaving.
+ *  - Each plane is drawn with the eye PINNED at its play position rather than
+ *    at the flying camera, so stars close at a constant world speed no matter
+ *    what the camera is doing. That is what stops them from being just more
+ *    tube.
+ */
+const STAR_PLANES = 8;
+const STAR_SPEED = 0.854; // tube-lengths per second
+const STAR_DOTS = 7;
+
+function makeStarPatterns(rng) {
+  return Array.from({ length: 4 }, () => (
+    Array.from({ length: STAR_DOTS }, () => {
+      // Rejection-sample an annulus: dots too near the vanishing point never
+      // visibly move, and dots outside the rim are off-screen for most of a
+      // plane's life.
+      let x = 0;
+      let y = 0;
+      let d = 0;
+      do {
+        x = rng() * 2 - 1;
+        y = rng() * 2 - 1;
+        d = Math.hypot(x, y);
+      } while (d < 0.25 || d > 1);
+      return [x, y];
+    })
+  ));
+}
+
+export function createStars(seed = 0x571a25) {
+  const rng = mulberry32(seed);
+  return { patterns: makeStarPatterns(rng), planes: [], spawn: 0, rng };
+}
+
+function updateStars(r, game, dt) {
+  const s = r.stars;
+  const flying = game.phase === 'warp' || game.phase === 'levelIn';
+  // Mid-drop ignition, exactly as the original: the claw has to be 0.286 down
+  // the tube before the first plane appears.
+  const lit = (game.phase === 'warp' && game.player.depth > 0.286)
+    || (game.phase === 'levelIn' && game.cam < -CAM_BACK * 0.34);
+
+  if (!flying) {
+    s.planes.length = 0;
+    s.spawn = 0;
+    return;
+  }
+  for (let i = s.planes.length - 1; i >= 0; i--) {
+    const pl = s.planes[i];
+    pl.depth -= STAR_SPEED * dt;
+    if (pl.depth <= 0.06) s.planes.splice(i, 1);
+  }
+  if (!lit) return;
+  s.spawn -= dt;
+  if (s.spawn <= 0 && s.planes.length < STAR_PLANES) {
+    s.spawn = 0.12 / STAR_SPEED;
+    s.planes.push({ depth: 1, pattern: Math.floor(s.rng() * 4) % 4 });
+  }
+}
+
+function drawStars(ctx, r, game) {
+  const s = r.stars;
+  if (!s.planes.length) return;
+  ctx.beginPath();
+  for (const pl of s.planes) {
+    // depthScale, NOT the flying camera — see the note above.
+    const k = depthScale(pl.depth) * WELL_R;
+    for (const [dx, dy] of s.patterns[pl.pattern]) {
+      const x = WELL_CX + dx * k;
+      const y = WELL_CY + dy * k;
+      // Drawn as a short radial streak rather than a dot: length grows as the
+      // plane closes, which is free motion blur and reads as speed.
+      const len = 1 + 7 * (1 - pl.depth) ** 2;
+      const m = Math.hypot(dx, dy) || 1;
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + (dx / m) * len, y + (dy / m) * len);
+    }
+  }
+  beam(ctx, '#bcd8ff', 1.1, 0.85, SCENERY_PASSES);
+}
+
 // --- the frame --------------------------------------------------------------
 
 /**
@@ -279,6 +374,7 @@ export function render(r, game, alpha, simDt) {
 
   consumeFx(r, game);
   updateParticles(r.particles, simDt);
+  updateStars(r, game, simDt);
   if (r.shake > 0) r.shake = Math.max(0, r.shake - SHAKE_DECAY * simDt);
 
   const scale = Math.min(cw / VIEW_W, ch / VIEW_H);
@@ -338,20 +434,38 @@ function fxColor(kind, game) {
 
 // --- the world --------------------------------------------------------------
 
+/**
+ * Where the eye is, for this frame. Set once at the top of drawWorld and read
+ * by TP() below; every projection in the renderer goes through that one
+ * function, so the camera cannot be applied to some things and not others.
+ *
+ * The whole between-wave sequence is this one number moving:
+ *   warp     0 -> 1, welded to the claw, accelerating
+ *   levelIn  -CAM_BACK -> 0, at CONSTANT velocity
+ * Everything dramatic comes from the reciprocal projection in geometry.js,
+ * not from any easing applied here. That is the entire lesson of the arcade
+ * original: the camera moves are trivially simple and the divide supplies all
+ * the drama. A canvas scale() cannot do it — a uniform scale is not a camera
+ * translation, and the earlier attempt to fake one that way was wrong.
+ */
+let camDepth = 0;
+
+/** Project through the active camera. The renderer's only projection call. */
+function TP(well, u, depth) {
+  return tubePointAt(well, u, depth, camDepth);
+}
+
+/** Nearest depth still in front of the camera; geometry behind it is dropped. */
+function nearLimit() {
+  return camDepth <= 0 ? 0 : Math.max(0, camDepth - 1 / WARP_K + 0.004);
+}
+
 function drawWorld(ctx, r, game) {
-  const well = game.well;
-  const zoom = levelInProgress(game);
+  camDepth = cameraDepth(game);
+  // How lit the well is: dimmed while it is arriving, full once it has.
+  const zoom = game.phase === 'warp' ? 1 : levelInProgress(game);
 
-  // The level-in flourish: the well arrives from the far end. Scaling the
-  // whole picture about the vanishing point is exactly what "flying into it"
-  // looks like, and it costs one transform instead of an animated depth.
-  if (zoom < 1) {
-    const s = 0.25 + 0.75 * easeOut(zoom);
-    ctx.translate(well.center.x, well.center.y);
-    ctx.scale(s, s);
-    ctx.translate(-well.center.x, -well.center.y);
-  }
-
+  drawStars(ctx, r, game);
   drawWell(ctx, game, zoom);
   if (game.phase === 'warp') drawWarpLane(ctx, game);
   drawSpikes(ctx, game);
@@ -361,10 +475,6 @@ function drawWorld(ctx, r, game) {
   drawShots(ctx, game);
   drawParticles(ctx, r, game);
   if (shouldDrawPlayer(game)) drawPlayer(ctx, r, game);
-}
-
-function easeOut(t) {
-  return 1 - (1 - t) * (1 - t);
 }
 
 function shouldDrawPlayer(game) {
@@ -386,10 +496,11 @@ function drawWell(ctx, game, zoom) {
   // Lane lines, rim to far end. Deliberately the dimmest thing on screen:
   // the well is scenery and the things in it are not, and a bright tube on an
   // additive display drowns out an enemy sitting on top of one of its lines.
+  const near = nearLimit();
   ctx.beginPath();
   for (let i = 0; i < edges; i++) {
-    const a = tubePoint(well, i, 0);
-    const b = tubePoint(well, i, TUBE_END);
+    const a = TP(well, i, near);
+    const b = TP(well, i, TUBE_END);
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
   }
@@ -397,10 +508,10 @@ function drawWell(ctx, game, zoom) {
 
   // The far end, and then the rim on top of it and brighter — the rim is the
   // line the player actually reads their position against.
-  for (const [depth, w, a] of [[TUBE_END, 1, 0.5], [0, 1.5, 0.72]]) {
+  for (const [depth, w, a] of [[TUBE_END, 1, 0.5], [near, 1.5, 0.72]]) {
     ctx.beginPath();
     for (let i = 0; i <= edges; i++) {
-      const p = tubePoint(well, i, depth);
+      const p = TP(well, i, depth);
       if (i === 0) ctx.moveTo(p.x, p.y);
       else ctx.lineTo(p.x, p.y);
     }
@@ -416,8 +527,8 @@ function drawWell(ctx, game, zoom) {
     const lane = laneOfU(well, e.u);
     ctx.beginPath();
     for (const side of [lane, lane + 1]) {
-      const a = tubePoint(well, side, 0);
-      const b = tubePoint(well, side, TUBE_END);
+      const a = TP(well, side, 0);
+      const b = TP(well, side, TUBE_END);
       ctx.moveTo(a.x, a.y);
       ctx.lineTo(b.x, b.y);
     }
@@ -432,10 +543,11 @@ function drawSpikes(ctx, game) {
     const h = game.spikes[lane] ?? 0;
     if (h < SPIKE_MIN) continue;
     const tip = spikeTip(h);
+    if (warpCulled(1, camDepth)) continue;
     ctx.beginPath();
     for (let i = 0; i <= steps; i++) {
-      const d = 1 - (1 - tip) * (i / steps);
-      const p = laneCenter(well, lane, d);
+      const d = Math.max(nearLimit(), 1 - (1 - tip) * (i / steps));
+      const p = TP(well, lane + 0.5, d);
       if (i === 0) ctx.moveTo(p.x, p.y);
       else ctx.lineTo(p.x, p.y);
     }
@@ -501,7 +613,7 @@ function drawBoss(ctx, r, game) {
   if (live.length > 1 && !dying) {
     ctx.beginPath();
     for (let i = 0; i < live.length; i++) {
-      const p = tubePoint(well, segmentU(game, live[i]), b.depth);
+      const p = TP(well, segmentU(game, live[i]), b.depth);
       if (i === 0) ctx.moveTo(p.x, p.y);
       else ctx.lineTo(p.x, p.y);
     }
@@ -525,7 +637,7 @@ function drawBoss(ctx, r, game) {
     ctx.beginPath();
     const edges = well.closed ? well.lanes : well.lanes + 1;
     for (let i = 0; i <= edges; i++) {
-      const p = tubePoint(well, i, Math.min(1, b.depth + BOSS_HALF * (1 - t)));
+      const p = TP(well, i, Math.min(1, b.depth + BOSS_HALF * (1 - t)));
       if (i === 0) ctx.moveTo(p.x, p.y);
       else ctx.lineTo(p.x, p.y);
     }
@@ -577,14 +689,13 @@ function drawPlayer(ctx, r, game) {
   const f = frameAt(game.well, p.lane + 0.5, p.depth, 0.5);
   const shielded = game.powerup?.type === 'shield';
 
-  // Down the tube the claw shrinks with everything else, which is right during
-  // play and wrong during the warp and a capture: those are the two moments it
-  // IS the thing you are watching, and at depth 1 it was a smudge smaller and
-  // dimmer than the spikes it is supposed to be dodging. Scaled back up to a
-  // floor of ~55% of rim size.
-  const away = game.phase === 'warp' || p.captor !== null;
-  const scale = away ? Math.max(1, 0.55 / depthScale(p.depth)) : 1;
+  // No special case for the warp any more. The camera flies to `player.depth`
+  // (see cameraScale), so a claw drawn at that depth lands back on the rim at
+  // full size automatically — the tube rushes past it instead of it shrinking
+  // away down the tube. It only needs scaling back up during a CAPTURE, where
+  // the camera stays put and the claw really is being dragged away.
   const captured = p.captor !== null;
+  const scale = captured ? Math.max(1, 0.55 / depthScale(p.depth)) : 1;
 
   // The same silhouette hud.js draws for the life counter. One definition, so
   // the icon can never drift from the ship it stands for.
@@ -616,8 +727,8 @@ function drawWarpLane(ctx, game) {
   const lane = game.player.lane;
   ctx.beginPath();
   for (const side of [lane, lane + 1]) {
-    const a = tubePoint(well, side, 0);
-    const b = tubePoint(well, side, TUBE_END);
+    const a = TP(well, side, nearLimit());
+    const b = TP(well, side, TUBE_END);
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
   }
@@ -637,7 +748,7 @@ function drawParticles(ctx, r, game) {
   for (const [color, group] of byColor) {
     ctx.beginPath();
     for (const q of group) {
-      const p = tubePoint(well, wrapLanePos(well, q.u), Math.max(0, Math.min(1, q.depth)));
+      const p = TP(well, wrapLanePos(well, q.u), Math.max(0, Math.min(1, q.depth)));
       // Shrink with age rather than dimming: one path per colour stays one
       // path, and on an additive display a shortening streak reads as a
       // cooling ember more convincingly than a fading one does.
@@ -673,7 +784,8 @@ function drawOverlays(ctx, r, game) {
 
   drawHUD(ctx, game, B, view);
 
-  if (game.levelFlash > 0 && game.phase === 'levelIn') {
+  const arriving = levelInProgress(game);
+  if (game.levelFlash > 0 && game.phase === 'levelIn' && arriving > 0.45) {
     ctx.beginPath();
     pathText(ctx, `LEVEL ${game.level}`, VIEW_W / 2, VIEW_H / 2 - 40, 3, 'center');
     B(game.spec.color, 2, Math.min(1, game.levelFlash));
@@ -684,10 +796,17 @@ function drawOverlays(ctx, r, game) {
     }
   }
 
-  if (game.phase === 'warp') {
-    ctx.beginPath();
-    pathText(ctx, 'WARP', VIEW_W / 2, 46, 2, 'center');
-    B('#ffffff', 1.5, 0.6 + 0.4 * Math.sin(r.time * 12));
+  // The punch-through: a hard white flash over the first moments of levelIn,
+  // covering the instant the camera is thrown clear behind the next well.
+  // Without it the camera appears to rewind; with it, you came out the other
+  // side of something.
+  if (game.phase === 'levelIn' && arriving < 0.12) {
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = '#ffffff';
+    ctx.globalAlpha = 0.8 * (1 - arriving / 0.12);
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
   }
 
   if (game.paused) {

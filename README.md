@@ -47,8 +47,10 @@ that kills one enemy at random. That rule is the arcade's, and the second
 charge's near-uselessness is kept deliberately — it is what stops the button
 from being the whole game.
 
-Clear a wave and you ride the tube down to the next one. Any spike you did not
-shoot out is still standing, and you have to pick a lane around it.
+Clear a wave and you drop down the tube and out through the far end of it,
+accelerating, stars streaking past — then the next well comes up out of the
+dark to meet you. Any spike you did not shoot out is still standing on the way
+down, and you have to pick a lane around it.
 
 Every fifth wave is the **Hydra**: a formation of armoured segments that sweeps
 the well and shoots down whichever lanes it covers. It never reaches the rim,
@@ -59,7 +61,7 @@ so it can only kill you with its shots and its escorts.
 There is nothing to build.
 
 ```sh
-node --test tests/*.test.js     # 237 tests
+node --test tests/*.test.js     # 244 tests
 npx http-server -c-1            # then open the printed URL
 ```
 

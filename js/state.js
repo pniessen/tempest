@@ -44,9 +44,53 @@ export { VIEW_W, VIEW_H, HUD_H, INITIALS_LEN };
 export const DT = 1 / 60;
 export const START_LIVES = 3;
 
-export const LEVEL_IN_TIME = 1.15;
+/**
+ * The between-wave transition, in two beats that are one continuous camera
+ * move: WARP flies you down and OUT through the far end of the well you just
+ * cleared, LEVEL_IN brings the next one rushing up to meet you.
+ *
+ * The durations and both curves are the arcade's, read off the 1981 source.
+ * The TOTAL was already about right at 3.85s — the arcade runs 3.55s to 4.06s
+ * depending on level. What was wrong was the split and the shape: 70% of the
+ * budget went on the slow half, and the arrival DECELERATED into place. The
+ * arcade spends ~42% on an accelerating drop where the whole screen is moving,
+ * and ~58% on an arrival that is nearly motionless for three quarters of its
+ * length and then slams.
+ */
+export const WARP_TIME = 1.72; // level 1; see warpTime()
+export const WARP_TIME_MIN = 1.21; // level 13 and up
+export const LEVEL_IN_TIME = 2.3;
 export const DYING_TIME = 1.5;
-export const WARP_TIME = 2.7;
+
+/**
+ * The drop shortens as the levels climb — 47 frames at level 1 down to 33 from
+ * level 13 on, in the original's terms.
+ */
+export function warpTime(level) {
+  const lv = Math.max(1, Math.floor(level));
+  return Math.max(WARP_TIME_MIN, WARP_TIME - (lv - 1) * ((WARP_TIME - WARP_TIME_MIN) / 12));
+}
+
+/**
+ * The drop's depth curve: uniformly accelerated, not linear and not eased.
+ * The arcade gives the claw a small initial velocity and a constant
+ * acceleration, which normalises to d = 0.35t + 0.65t^2 — it ends between four
+ * and six times faster than it starts. The perspective divide then compounds
+ * that into the actual rush; see geometry.js's warpScale.
+ */
+export function warpDepth(t) {
+  const u = Math.min(1, Math.max(0, t));
+  return Math.min(1, 0.35 * u + 0.65 * u * u);
+}
+
+/**
+ * How far behind the new well the camera is thrown at punch-through, in
+ * tube-lengths, and where the fly-in flies it back from — at CONSTANT
+ * velocity. Constant velocity through a 1/z divide is what produces the
+ * arcade's arrival: 90% of the growth happens in the last quarter of a second.
+ * Any easing curve applied to the SCALE instead destroys it.
+ */
+export const CAM_BACK = 6.75;
 export const GAME_OVER_TIME = 3.4;
 
 /**
@@ -108,6 +152,15 @@ export function createGame(modeKey = 'rookie', seed = 1) {
     remaining: 0,
     spawnTimer: 0,
     nextId: 1,
+
+    /**
+     * Camera position in tube-lengths: 0 during play, 0 -> 1 through the warp
+     * drop, then -CAM_BACK -> 0 through the level-in. Plain state, read by
+     * render.js — the renderer owns the projection, the simulation owns where
+     * the eye is.
+     */
+    cam: 0,
+    warpTime: WARP_TIME,
 
     events: [],
     fx: [],
@@ -186,6 +239,7 @@ export function startLevel(game, level, fresh = true) {
   if (game.spec.boss && !game.bossDefeated) game.boss = createBoss(game, level);
 
   game.levelFlash = 1;
+  game.cam = -CAM_BACK;
   setPhase(game, 'levelIn', LEVEL_IN_TIME);
   game.events.push('levelStart');
 }
@@ -286,7 +340,14 @@ function updateAttract(game, input, seed) {
  */
 function updateLevelIn(game, input, dt) {
   movePlayer(game, input, dt);
-  if (game.phaseTimer <= 0) setPhase(game, 'playing');
+  // Linear in CAMERA POSITION. The reciprocal projection turns that into the
+  // arrival: barely moving for most of it, then slamming home. Easing the
+  // scale directly — which is what this used to do — cannot produce it.
+  game.cam = -CAM_BACK * (1 - levelInProgress(game));
+  if (game.phaseTimer <= 0) {
+    game.cam = 0;
+    setPhase(game, 'playing');
+  }
 }
 
 function updatePlaying(game, input, dt) {
@@ -321,6 +382,7 @@ function updatePlaying(game, input, dt) {
 }
 
 function beginDying(game) {
+  game.cam = 0;
   resetCombo(game);
   clearShots(game);
   clearCapsules(game);
@@ -407,7 +469,9 @@ function endRun(game) {
 function beginWarp(game) {
   clearShots(game);
   game.player.depth = 0;
-  setPhase(game, 'warp', WARP_TIME);
+  game.cam = 0;
+  game.warpTime = warpTime(game.level);
+  setPhase(game, 'warp', game.warpTime);
   game.events.push('warpStart');
 }
 
@@ -425,10 +489,15 @@ function updateWarp(game, input, dt) {
   updateCapsules(game, dt);
   updatePowerup(game, dt);
 
-  p.depth = Math.min(1, p.depth + dt / WARP_TIME);
-  if (p.depth > 0.05 && game.waveRng() < 0.35) {
-    game.fx.push({ kind: 'warp', u: p.lane + 0.5, depth: p.depth });
-  }
+  // Driven off the phase clock rather than integrated, so the curve is exact
+  // and the arrival lands on the same frame the timer does. `player.depth` is
+  // the CAMERA's depth as well as the claw's — render.js flies the picture to
+  // it, and the claw rides along at the rim.
+  // The camera is WELDED to the claw for the whole drop, which is why the claw
+  // holds its size and screen position while the tube streams past it. Driven
+  // off the phase clock rather than integrated, so the curve is exact.
+  p.depth = warpDepth(warpProgress(game));
+  game.cam = p.depth;
 
   const h = game.spikes[p.lane] ?? 0;
   if (h >= SPIKE_MIN && p.depth >= spikeTip(h)) {
@@ -441,11 +510,14 @@ function updateWarp(game, input, dt) {
     game.spikes[p.lane] = 0;
   }
 
-  if (p.depth >= 1) {
-    // Counted on ARRIVAL, not on departure: a warp that ends on a spike is not
-    // a wave cleared, and counting it at the start also counted it twice when
-    // the retry succeeded.
+  if (game.phaseTimer <= 0) {
+    // Punch-through. One frame: the camera is thrown clear behind the next
+    // well and the sound hard-cuts. Counted on ARRIVAL, not on departure — a
+    // warp that ends on a spike is not a wave cleared, and counting it at the
+    // start also counted it twice when the retry succeeded.
+    p.depth = 1;
     game.stats.waves += 1;
+    game.events.push('warpBreak');
     const cleared = game.well.lanes - spikesRemaining(game);
     award(game, levelBonus(game.level), 'levelBonus');
     if (cleared > 0) award(game, cleared * 25, 'spikeBonus');
@@ -497,10 +569,25 @@ function updateGameOver(game) {
 
 // --- readouts for the renderer ---------------------------------------------
 
-/** 0..1 zoom factor for the level-in flourish. 1 = fully arrived. */
+/** 0..1 through the level-in flourish. 1 = fully arrived. */
 export function levelInProgress(game) {
   if (game.phase !== 'levelIn') return 1;
   return 1 - game.phaseTimer / LEVEL_IN_TIME;
+}
+
+/** 0..1 through the warp drop. */
+export function warpProgress(game) {
+  if (game.phase !== 'warp') return 0;
+  return Math.min(1, Math.max(0, 1 - game.phaseTimer / game.warpTime));
+}
+
+/**
+ * The camera position the renderer should project through. Read from the phase
+ * rather than trusting `game.cam` directly, so a stale value from an
+ * interrupted transition can never leak into a phase that has no camera move.
+ */
+export function cameraDepth(game) {
+  return game.phase === 'warp' || game.phase === 'levelIn' ? game.cam : 0;
 }
 
 export function isPlayable(game) {

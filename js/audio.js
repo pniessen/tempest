@@ -60,6 +60,20 @@ export function createAudio(contextFactory = defaultContextFactory) {
   let noise = null;
 
   const bed = { nextTime: 0, step: 0, on: false };
+  /** The warp drop's oscillator, so punch-through can cut it dead. */
+  let warpBed = null;
+
+  function stopWarpBed() {
+    if (!warpBed || !ctx) return;
+    try {
+      warpBed.g.gain.cancelScheduledValues(ctx.currentTime);
+      warpBed.g.gain.setValueAtTime(0.0001, ctx.currentTime);
+      warpBed.o.stop(ctx.currentTime + 0.02);
+    } catch {
+      // Already stopped. Nothing to do.
+    }
+    warpBed = null;
+  }
 
   function savePrefs() {
     try {
@@ -208,9 +222,70 @@ export function createAudio(contextFactory = defaultContextFactory) {
     comboLost: () => tone(420, 0.16, { to: 200, type: 'square', gain: 0.1 }),
     extraLife: () => chord([523, 659, 784, 1046], 0.3, { type: 'square', gain: 0.22, stagger: 0.07 }),
     levelStart: () => chord([196, 294, 392], 0.5, { type: 'sawtooth', gain: 0.16, stagger: 0.06 }),
-    warpStart: () => {
-      tone(110, 1.6, { to: 1600, type: 'sawtooth', gain: 0.2 });
-      burst(1.6, { freq: 200, to: 4000, gain: 0.18, q: 2 });
+    // The two-part warp. Both halves are RECIPROCAL sweeps — 1/(a - bt), the
+    // same shape as the visual zoom — and they go in OPPOSITE directions,
+    // which is the whole trick. The previous version swept a tone and a noise
+    // band upward simultaneously over the same 1.6s, so the arrival's sound
+    // fought its picture instead of selling it.
+    //
+    // Stepped by hand rather than with exponentialRampToValueAtTime, which
+    // gives constant semitones per second. The arcade's is constant PERIOD
+    // change per second and accelerates far harder at the top.
+    warpStart: game => {
+      stopWarpBed();
+      if (!ctx || !a.sfxOn) return;
+      const dur = game?.warpTime ?? 1.7;
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      // Sawtooth stands in for the original's 5-bit-poly buzz: raspy and
+      // harmonically dense rather than a clean tone.
+      o.type = 'sawtooth';
+      const t0 = ctx.currentTime;
+      const STEPS = 48;
+      for (let i = 0; i <= STEPS; i++) {
+        const t = (i / STEPS) * dur;
+        // 140Hz climbing away to nothing, hyperbolically.
+        o.frequency.setValueAtTime(27000 / Math.max(4, 193 - 118 * t), t0 + t);
+      }
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.2, t0 + 0.05);
+      o.connect(g);
+      g.connect(sfxGain);
+      o.start(t0);
+      o.stop(t0 + dur + 0.4);
+      warpBed = { o, g };
+    },
+
+    // Punch-through: the drop's buzz is CUT, not faded, and replaced by a wide
+    // noise wash that darkens as the next well comes up. It deliberately
+    // outlasts the arrival by half a second.
+    warpBreak: () => {
+      stopWarpBed();
+      if (!ctx || !a.sfxOn || !noise) return;
+      const t0 = ctx.currentTime;
+      const DUR = 2.86;
+      const src = ctx.createBufferSource();
+      src.buffer = noise;
+      src.loop = true;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.Q.value = 0.7;
+      const STEPS = 48;
+      for (let i = 0; i <= STEPS; i++) {
+        const t = (i / STEPS) * DUR;
+        lp.frequency.setValueAtTime(54000 / (17 + 22.4 * t), t0 + t);
+      }
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.2, t0 + 0.02);
+      g.gain.setValueAtTime(0.2, t0 + DUR * 0.75);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + DUR);
+      src.connect(lp);
+      lp.connect(g);
+      g.connect(sfxGain);
+      src.start(t0);
+      src.stop(t0 + DUR + 0.05);
+      tone(120, 0.18, { to: 40, type: 'square', gain: 0.22 });
     },
     gameOver: () => chord([392, 294, 196, 131], 0.55, { type: 'sawtooth', gain: 0.24, stagger: 0.16 }),
     scoreSaved: () => chord([659, 880, 1318], 0.3, { type: 'square', gain: 0.2, stagger: 0.06 }),
@@ -279,13 +354,16 @@ export function createAudio(contextFactory = defaultContextFactory) {
     return Math.max(0, Math.min(1, 1 - best));
   }
 
-  const BED_PHASES = new Set(['playing', 'levelIn', 'dying', 'warp']);
+  // The warp and the arrival are NOT backed by the drone — they get the two
+  // sweeps above and nothing else, so the hard cut at punch-through lands in
+  // something close to silence.
+  const BED_PHASES = new Set(['playing', 'dying']);
 
   a.processEvents = (events, game) => {
     if (!ctx) return;
     for (const name of events) {
       const h = HANDLERS[name];
-      if (typeof h === 'function') h();
+      if (typeof h === 'function') h(game);
     }
     if (game && BED_PHASES.has(game.phase)) updateBed(game);
     else bed.nextTime = ctx.currentTime + 0.02;

@@ -140,7 +140,7 @@ wave before the ring appears.
 
 ## Testing conventions
 
-- Run with `node --test tests/*.test.js`. **237 tests, all green.**
+- Run with `node --test tests/*.test.js`. **244 tests, all green.**
 - `tests/helpers.js` is shared scaffolding and deliberately not named
   `*.test.js`. `mkGame()` gives a level parked in `playing` with the tube
   emptied and both signal channels drained, so a test counting cues counts its
@@ -271,3 +271,107 @@ the SQUARE of line width. The single biggest consumer was the well — explicitl
 the dimmest thing on screen. `beam()` now takes a `passes` argument and the two
 highest-area, lowest-salience path sets (the well, the particle spray) draw two
 passes instead of three. Everything the player aims at keeps all three.
+
+---
+
+## The between-wave warp, rebuilt from the original source (2026-08-02)
+
+The transition was underwhelming next to the arcade's, and researching it
+turned up the **original 1981 Atari source** (Dave Theurer; `ALWELG.MAC`,
+`ALDIS2.MAC`, `ALSOUN.MAC`, mirrored at github.com/mwenge/tempest). Almost
+everything below is read off that rather than inferred.
+
+### What was wrong
+
+Not the total duration — 3.85s against the arcade's 3.55-4.06s was fine. Three
+other things were:
+
+1. **No camera at all.** The well was drawn with the play transform for the
+   whole warp; only `player.depth` animated. Nothing conveyed travel.
+2. **The motion decelerated.** Depth advanced linearly and `depthScale` is
+   compressive, so screen-space speed is the projection's derivative:
+   `-2.5/(1 + 1.5d)^2`, i.e. **-2.5 at the rim falling to -0.4 at the far
+   end.** You slowed to a sixth of your starting speed. A warp should do the
+   opposite.
+3. **The arrival used `easeOut`.** Decelerating into place is the exact
+   inverse of the arcade curve, and was the single biggest cause of the
+   flatness — ahead of the missing camera.
+
+### What the arcade actually does
+
+**The zoom is RECIPROCAL — not linear, and not exponential either.** Both
+halves are `scale = 1/(a - bt)`, and all of the drama comes from the
+perspective divide rather than from any easing:
+
+- **Drop** (47 frames at level 1 down to 33 by level 13, so 1.72s -> 1.21s):
+  the camera is *welded to the claw* and uniformly accelerated. Normalised,
+  `d = 0.35t + 0.65t^2` — it ends 4-6x faster than it starts. Because the
+  camera rides the claw, the claw holds constant size and screen position for
+  the whole drop while the tube streams past it, and the far end grows to
+  exactly rim size at the instant you punch through.
+- **Punch-through**, one frame: the eye is thrown to **-6.75 tube-lengths**
+  behind the next well.
+- **Fly-in** (63 frames, 2.30s): the camera returns at **constant velocity**.
+  Through a 1/z divide that produces the arrival — the well is at 10% size
+  with a quarter of a second left, and 90% of the growth happens in the last
+  0.55s. It slams; it does not zoom.
+
+**`depthScale` cannot be used for this.** Expanded it is
+`(1 - 0.65d)/(1 + 1.5d)` — a Mobius map whose numerator depends on `d`. A
+camera translation is only the substitution `d -> d - cam` under a *pure*
+divide. Scaling the whole picture by `1/depthScale(cam)` looks plausible, was
+the first thing tried here, and is geometrically wrong. `warpScale(d, cam)` in
+geometry.js is a true 1/z divide with `WARP_K = 6.143`, chosen so it agrees
+with `depthScale` at both ends of the tube and is merely steeper in between.
+
+**The starfield is most of the travel sensation**, and it was missing
+entirely. Eight planes of dots closing at a constant world speed, drawn with
+the eye pinned at its *play* position rather than at the flying camera — which
+is what stops them being more tube. It lights up **mid-drop**, once the claw
+passes depth 0.286, so the stars appear while you are still inside the well
+you are leaving.
+
+**The well does not rotate.** There is no rotation code anywhere in the 1981
+game; that is a Tempest 2000 invention. `ROTDIS` is a dirty flag for "rebuild
+well". Worth recording because it is a natural thing to add and it would be
+wrong.
+
+### The sound
+
+Two POKEYs; both warp sounds sit on the same channel so the second cleanly
+replaces the first. Both are reciprocal sweeps, **in opposite directions**:
+
+- **Drop** — a raspy 5-bit-poly buzz whose pitch rises as
+  `f = 27000/(193 - 123t)`: 140Hz, still only 465Hz at 1.1s, then away to
+  inaudible right as the drop ends.
+- **Punch-through** — hard cut, no fade.
+- **Fly-in** — white noise whose clock *falls* as `54000/(17 + 22.4t)`, 3.2kHz
+  down to 794Hz over 2.86s, deliberately outlasting the 2.3s arrival.
+
+The old version swept a tone *and* a noise band upward simultaneously over one
+1.6s span, so the arrival's sound actively fought its picture. Both sweeps are
+now stepped by hand with `setValueAtTime`:
+`exponentialRampToValueAtTime` gives constant semitones per second, but the
+arcade's is constant *period* change per second, which accelerates far harder
+at the top.
+
+The drone is also silenced for the whole transition, so the cut at
+punch-through lands in near-silence.
+
+### Confirmed as already correct, and left alone
+
+Total duration; the player keeping steering through both halves; the spike
+collision model (per-frame check of the claw's own lane against the tip);
+spikes surviving death; `FAR_SCALE` 0.14 against the arcade's 0.152; and the
+`warp`/`levelIn` split as two sim phases, which is exactly the original's
+`CDROP` -> `CNEWV2` structure.
+
+One divergence kept deliberately: the arcade adds a **1.1s "AVOID SPIKES"
+pause** before the drop when spikes are alive and the level is 7 or below.
+Not implemented — the warp lane is highlighted instead, which serves the same
+purpose without stopping the game dead.
+
+Unresolved: the arcade's exact frame rate during the transition. The main
+loop's floor is 36.6ms, but `ALCOMN.MAC` declares 20 frames/second, so every
+duration could be up to 1.37x longer on real hardware. The *ratios* and curve
+shapes are unaffected, and those are what carry the feel.

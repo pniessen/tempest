@@ -6,8 +6,10 @@ import {
 import {
   createGame, updateGame, startRun, startLevel, setPhase, togglePause, restartRun,
   levelInProgress, modeByKey, MODES, START_LIVES,
-  LEVEL_IN_TIME, DYING_TIME, WARP_TIME, GAME_OVER_TIME,
+  LEVEL_IN_TIME, DYING_TIME, WARP_TIME, WARP_TIME_MIN, GAME_OVER_TIME,
+  warpDepth, warpTime, cameraDepth, CAM_BACK,
 } from '../js/state.js';
+import { warpScale, depthScale } from '../js/geometry.js';
 import { spawnEnemy } from '../js/enemies.js';
 import { killPlayer } from '../js/player.js';
 import { MAX_SPIKE } from '../js/spikes.js';
@@ -500,4 +502,109 @@ test('the superzapper doubles as the letter key so initials work on touch', () =
   setPhase(g, 'enterScore');
   updateGame(g, mkInput({}, ['zap']), DT, 1);
   assert.equal(g.initials[0], 'B');
+});
+
+// --- the warp ---------------------------------------------------------------
+
+test('the drop accelerates instead of crawling', () => {
+  // The arcade gives the claw a small initial velocity and constant
+  // acceleration. The previous version moved it linearly in DEPTH, which —
+  // because the projection is compressive — meant it visibly slowed down as it
+  // went. These two assertions are the difference between a warp and a lift.
+  assert.ok(warpDepth(0) === 0 && Math.abs(warpDepth(1) - 1) < 1e-9);
+  const firstHalf = warpDepth(0.5) - warpDepth(0);
+  const secondHalf = warpDepth(1) - warpDepth(0.5);
+  assert.ok(secondHalf > firstHalf * 1.6,
+    `second half covers ${(secondHalf / firstHalf).toFixed(2)}x the first — not accelerating`);
+  for (let t = 0.05; t <= 1; t += 0.05) {
+    assert.ok(warpDepth(t) > warpDepth(t - 0.05), 'must be monotonic');
+  }
+});
+
+test('the warp projection agrees with the play projection at both ends', () => {
+  // warpScale is a true 1/z divide and depthScale is not, so they cannot be
+  // the same function — but they must line up at the rim and the far end, or
+  // the picture jumps on the frame the warp begins.
+  assert.ok(Math.abs(warpScale(0, 0) - depthScale(0)) < 1e-9);
+  assert.ok(Math.abs(warpScale(1, 0) - depthScale(1)) < 1e-3);
+  // And be steeper in between; that is the whole point of using it.
+  assert.ok(warpScale(0.3, 0) < depthScale(0.3) * 0.8);
+});
+
+test('the arrival is back-loaded — it slams rather than eases', () => {
+  // Camera linear, projection reciprocal. Nearly all of the growth lands in
+  // the last moments. An eased scale curve produces the exact opposite and is
+  // what made the old arrival feel like walking up to the next well.
+  const size = u => warpScale(0, -CAM_BACK * (1 - u));
+  const total = size(1) - size(0);
+  assert.ok((size(0.5) - size(0)) / total < 0.05,
+    'the first half of the arrival should be almost motionless');
+  assert.ok((size(1) - size(0.85)) / total > 0.5,
+    'over half the growth belongs in the last 15%');
+});
+
+test('the drop shortens as the levels climb, and never past its floor', () => {
+  assert.ok(Math.abs(warpTime(1) - WARP_TIME) < 1e-9);
+  assert.ok(warpTime(6) < warpTime(1));
+  assert.equal(warpTime(13), WARP_TIME_MIN);
+  assert.equal(warpTime(400), WARP_TIME_MIN);
+});
+
+test('the camera flies forward continuously and is zero everywhere else', () => {
+  const g = mkGame(2);
+  g.remaining = 0;
+  g.spikes.fill(0);
+  assert.equal(cameraDepth(g), 0, 'no camera move during play');
+
+  step(g, 1);
+  assert.equal(g.phase, 'warp');
+
+  let prev = -Infinity;
+  let sawWarp = false;
+  let sawLevelIn = false;
+  for (let i = 0; i < Math.round(5 / DT); i++) {
+    step(g, 1);
+    const cam = cameraDepth(g);
+    if (g.phase === 'warp') {
+      assert.ok(cam >= prev, 'the drop must never reverse');
+      assert.ok(cam >= 0 && cam <= 1);
+      prev = cam;
+      sawWarp = true;
+    } else if (g.phase === 'levelIn') {
+      if (!sawLevelIn) prev = -CAM_BACK - 0.01; // the punch-through jump
+      assert.ok(cam >= prev - 1e-9, 'the arrival must never reverse');
+      assert.ok(cam >= -CAM_BACK - 1e-9 && cam <= 0 + 1e-9);
+      prev = cam;
+      sawLevelIn = true;
+    } else if (g.phase === 'playing') {
+      assert.equal(cameraDepth(g), 0, 'the camera must be home once play resumes');
+      break;
+    }
+  }
+  assert.ok(sawWarp && sawLevelIn);
+});
+
+test('the whole transition lands in the arcade`s window', () => {
+  const g = mkGame(2);
+  g.remaining = 0;
+  g.spikes.fill(0);
+  step(g, 1);
+  assert.equal(g.phase, 'warp');
+  const total = stepUntil(g, x => x.phase === 'playing', 8);
+  // The arcade runs 3.55s (high level) to 4.06s (level 1) for a clean well.
+  assert.ok(total > 3.3 && total < 4.3, `transition took ${total.toFixed(2)}s`);
+});
+
+test('punch-through announces itself exactly once', () => {
+  const g = mkGame(2);
+  g.remaining = 0;
+  g.spikes.fill(0);
+  let breaks = 0;
+  for (let i = 0; i < Math.round(6 / DT); i++) {
+    step(g, 1);
+    breaks += countEvents(g, 'warpBreak');
+    g.events.length = 0;
+    if (g.phase === 'playing' && i > 10) break;
+  }
+  assert.equal(breaks, 1);
 });

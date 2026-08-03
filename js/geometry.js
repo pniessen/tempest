@@ -54,6 +54,52 @@ export function depthScale(depth) {
   return FAR_SCALE + (1 - FAR_SCALE) * ((1 - d) / (1 + DEPTH_K * d));
 }
 
+/**
+ * The warp projection: a TRUE 1/z perspective divide, with the camera at
+ * `cam` (in tube-lengths; 0 is the rim, negative is behind the well).
+ *
+ * `depthScale` above cannot be used for this, and the reason is worth stating
+ * because it is not obvious. Expanded, depthScale is (1 - 0.65d)/(1 + 1.5d) —
+ * a Mobius map whose NUMERATOR depends on d. A camera translation is only a
+ * substitution d -> d - cam under a pure divide; under that map it gives
+ * geometrically wrong results. Scaling the whole picture by 1/depthScale(cam)
+ * looks plausible and is not the same thing.
+ *
+ * WARP_K is the arcade's: the original divides by (depth - eye) with the eye
+ * 16 units in front of the rim and 224 units to the far end, giving a ratio
+ * between 5.1 and 8.6 depending on the well. 6.143 is picked so that
+ * warpScale(1, 0) lands exactly on FAR_SCALE, i.e. the warp projection agrees
+ * with the play projection at both ends of the tube and is merely steeper in
+ * between — which is what makes a camera move through it dramatic.
+ *
+ * The near clamp is the original's too (CHKDEP): without it, geometry level
+ * with the camera divides by zero.
+ */
+export const WARP_K = 6.143;
+const WARP_NEAR_CLAMP = 0.375;
+
+export function warpScale(depth, cam) {
+  return 1 / Math.max(WARP_NEAR_CLAMP, 1 + WARP_K * (depth - cam));
+}
+
+/** Is this depth behind the camera, and so to be dropped entirely? */
+export function warpCulled(depth, cam) {
+  return depth < cam - 1 / WARP_K;
+}
+
+/**
+ * Project through whichever divide applies. `cam === 0` is ordinary play and
+ * uses depthScale, so nothing about the game outside the warp changes.
+ */
+export function tubePointAt(well, u, depth, cam = 0) {
+  const s = cam === 0 ? depthScale(depth) : warpScale(depth, cam);
+  const p = rimAt(well, u);
+  return {
+    x: well.center.x + (p.x - well.center.x) * s,
+    y: well.center.y + (p.y - well.center.y) * s,
+  };
+}
+
 // --- shape outlines ---------------------------------------------------------
 // Unit space: x right, y DOWN (screen convention), roughly within [-1, 1].
 // Outlines are polygons (closed) or polylines (open); makeWell resamples them
